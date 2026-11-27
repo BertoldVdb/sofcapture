@@ -201,6 +201,7 @@ pub fn cfg_msg(id: Id, rate: u8) -> Vec<u8> {
 }
 
 /// Keeps the polled port settings (UART1 8N1 if none), sets baud and UBX-only output.
+/// I2C has no baud: those bytes are reserved there.
 pub fn cfg_prt(polled: Option<&[u8]>, baud: u32) -> Vec<u8> {
     let mut p: Vec<u8> = match polled {
         Some(p) if p.len() == 20 => p.to_vec(),
@@ -212,25 +213,29 @@ pub fn cfg_prt(polled: Option<&[u8]>, baud: u32) -> Vec<u8> {
             p
         }
     };
-    p[8..12].copy_from_slice(&baud.to_le_bytes());
+    if p[0] != PORT_I2C {
+        p[8..12].copy_from_slice(&baud.to_le_bytes());
+    }
     p[14..16].copy_from_slice(&0x0001u16.to_le_bytes());
     frame(CFG_PRT, &p)
 }
 
 /// UBX port ids, as in CFG-PRT.
+pub const PORT_I2C: u8 = 0;
 pub const PORT_UART1: u8 = 1;
 pub const PORT_UART2: u8 = 2;
 pub const PORT_USB: u8 = 3;
 
 /// Configuration keys (u-blox generation 9/10 interface description).
 pub mod key {
-    use super::{PORT_UART2, PORT_USB};
+    use super::{PORT_I2C, PORT_UART2, PORT_USB};
 
     pub fn uart_baud(port: u8) -> u32 {
         if port == PORT_UART2 { 0x4053_0001 } else { 0x4052_0001 }
     }
     pub fn out_ubx(port: u8) -> u32 {
         match port {
+            PORT_I2C => 0x1072_0001,
             PORT_UART2 => 0x1076_0001,
             PORT_USB => 0x1078_0001,
             _ => 0x1074_0001,
@@ -251,6 +256,7 @@ pub mod key {
             _ => unreachable!("no CFG-MSGOUT key for {id:?}"),
         };
         match port {
+            PORT_I2C => uart1 - 1,
             PORT_UART2 => uart1 + 1,
             PORT_USB => uart1 + 2,
             _ => uart1,
@@ -362,6 +368,8 @@ mod tests {
         assert_eq!(key::msgout(TIM_TP, PORT_USB), 0x2091_0180);
         assert_eq!((key::out_ubx(PORT_USB), key::out_nmea(PORT_USB)), (0x1078_0001, 0x1078_0002));
         assert_eq!((key::out_ubx(1), key::out_nmea(2)), (0x1074_0001, 0x1076_0002));
+        assert_eq!((key::msgout(NAV_PVT, PORT_I2C), key::msgout(TIM_TP, PORT_I2C)), (0x2091_0006, 0x2091_017D));
+        assert_eq!((key::out_ubx(PORT_I2C), key::out_nmea(PORT_I2C)), (0x1072_0001, 0x1072_0002));
         let mut m8 = vec![0u8; 40];
         m8[30..38].copy_from_slice(b"00080000");
         assert_eq!(Version::parse(&m8).unwrap().generation(), 8);
@@ -407,5 +415,10 @@ mod tests {
         let (_, p) = split(&f);
         assert_eq!(u32_at(p, 8), 38400);
         assert_eq!((p[0], p[12], u16_at(p, 14)), (1, 0x07, 0x0001));
+        // I2C: the address in the mode stays, and no baud goes into the reserved bytes.
+        (polled[0], polled[4]) = (PORT_I2C, 0x84);
+        let f = cfg_prt(Some(&polled), 38400);
+        let (_, p) = split(&f);
+        assert_eq!((p[0], p[4], u32_at(p, 8), u16_at(p, 14)), (PORT_I2C, 0x84, 0, 0x0001));
     }
 }

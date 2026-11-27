@@ -153,7 +153,7 @@ being silently ignored. A file given with `--config` must exist. Without
 | `sampler.gnss_window_s` | 6 | Span of the GNSS tags in `model_gnss` (1–600 s), at most 10000 tags. More tags in the span average out more noise. |
 | `sampler.default_rate_hz` | 50 | Sampling rate (0.1–1000 Hz) for a controller with a board, and for MQTT requests without `rate_hz`. It is also the rate of chrony samples. |
 | `sampler.model_hz` | 1 | How often `controllers/<id>/model` is published (0.1–1000 Hz). A client can ask for more with `model_hz` in its want request. Changes such as a new epoch, a fit appearing or disappearing, or a different GNSS reference are published straight away. |
-| `sampler.rt_prio` | none | Run the sampler threads SCHED_FIFO at this priority (1–99) and lock sofd's memory. |
+| `sampler.rt_prio` | none | Run the sampler threads SCHED_FIFO at this priority (1–99) and lock sofd's memory. A `pps_gpio` poller runs at it too, and at 60 without it. |
 | `sampler.cpu` | none | Pin the sampler threads to this CPU. |
 | `sampler.max_cpu_latency_us` | none | While sampling, keep the CPUs out of sleep states that take longer than this to leave. |
 | `sampler.cpu_governor` | none | While sampling, use this cpufreq governor on `cpu` if it is set, or on all CPUs otherwise. The previous governor is restored afterwards. |
@@ -161,7 +161,7 @@ being silently ignored. A file given with `--config` must exist. Without
 | `gnss.attach` | `"all"` | Which sofgnss boards to use. `"all"` means every board with the sofgnss descriptors and `"none"` means none. A list of USB serials picks those boards, whatever their descriptors say. |
 | `gnss.defaults` | | Board options (below) for every board, receiver and USB module. |
 | `gnss.boards.<serial>` | | Board options for one board, by USB serial. Each option set here replaces the one from `defaults`. Options left out fall back to `defaults`, then to the built-in default. |
-| `gnss.receivers.<name>` | none | A receiver without a sofgnss board ([below](#receivers-without-a-board)). It needs `tty`, and takes `pps` (a /dev/pps device) or `pps_gpio` (a Raspberry Pi GPIO number, polled). Without either it has no pulses and only passes data, unless `serial_delay_ns` is set ([serial timing](#serial-timing)). It takes the board options except `div`, `sof_delay_ns` and `firmware`, plus `serial_delay_ns`. Options left out fall back to `defaults`, and `{serial}` in `chrony` is replaced by the name. An entry without `tty` holds the options of the USB module of that name. |
+| `gnss.receivers.<name>` | none | A receiver without a sofgnss board ([below](#receivers-without-a-board)). It needs `tty`, or `i2c` for a receiver on an I2C bus ([I2C](#on-i2c), with `i2c_addr` and `i2c_max_transfer`), and takes `pps` (a /dev/pps device) or `pps_gpio` (a Raspberry Pi GPIO number, polled). Without either it has no pulses and only passes data, unless `serial_delay_ns` is set ([serial timing](#serial-timing)). It takes the board options except `div`, `sof_delay_ns` and `firmware`, plus `serial_delay_ns`. Options left out fall back to `defaults`, and `{serial}` in `chrony` is replaced by the name. An entry without `tty` and `i2c` holds the options of the USB module of that name. |
 | `gnss.usb_receivers` | `"none"` | Which u-blox modules on their own USB port to use ([below](#usb-modules)): `"all"`, `"none"` or a list of names. A module's name is its USB serial, or `usb-<port>` (for example `usb-1-1.3`) when it has none. |
 | `gnss.external.<client>` | none | An MQTT client that may act as a GNSS reference ([below](#gnss-reference-from-an-mqtt-client)). It takes `chrony` (a socket path) and `sof_delay_ns` (as for boards). The client `*` allows every client not listed by name. |
 
@@ -374,7 +374,7 @@ The states on `gnss/<serial>/status` are `opening`, `updating`, `restarting`,
 image to install) for firmware, then `probing`, `identifying`,
 `configuring`, `verifying`, `ubx` (running), `nmea_fallback`, `passive`,
 `detached`, `absent` and `error`. The status also carries `locked`,
-`controller`, `tty`, `port`, `baud`, `sof_delay_ns` (the delay in use),
+`controller`, `tty` (or `i2c` and `i2c_addr`), `port`, `baud`, `sof_delay_ns` (the delay in use),
 `receiver` (MON-VER), `firmware` (`version`, `platform`, `partition`, `elf_sha256`, `reset_reason`)
 and `message`.
 
@@ -635,7 +635,8 @@ With `pps` the kernel takes the timestamp in its interrupt handler, 4 to
 8.5 µs late on a Raspberry Pi 4 (median 7.5 µs), and sofd reads it with a
 non-blocking `PPS_FETCH` every time it polls the serial port (every 20 ms at
 most). With `pps_gpio` sofd times the rising edge itself, as it times the frame
-counter: a SCHED_FIFO thread off CPU 0 sleeps until 300 µs before the
+counter: a SCHED_FIFO thread off CPU 0 (at `sampler.rt_prio`, or 60 when
+that is not set) sleeps until 300 µs before the
 expected edge and reads the GPIO level register until it rises, timestamping
 each read with the ARM generic timer, which CLOCK_MONOTONIC_RAW counts. The
 edge lies within the reads around it, ±0.2 µs on a Pi 4, at about 0.05 % of a
@@ -662,6 +663,43 @@ controller dated this way agreed with a board on another controller to
 The serial port must be free: turn off a serial console or getty on it, and
 stop gpsd. sofd opens the port exclusively and retries with a backoff when it
 cannot.
+
+#### On I2C
+
+A u-blox receiver can also be wired to an I2C bus of the host (DDC in u-blox
+terms), with `i2c` in place of `tty`. Pulses, labelling, chrony and MQTT work
+as on a serial port.
+
+```jsonc
+"gnss": {
+  "receivers": {
+    "gps": { "i2c": "/dev/i2c-1", "pps_gpio": 18 },
+    // "i2c_addr": 66 (0x42, the u-blox default), "i2c_max_transfer": 16
+  }
+}
+```
+
+The receiver is a slave, so sofd asks it every 10 ms how many bytes are
+waiting (registers 0xFD and 0xFE) and reads them from the stream register
+(0xFF). No transfer is longer than `i2c_max_transfer` bytes, 16 unless set
+(4 to 8192), because some I2C hosts take no more. A frame for the receiver is
+split over several transfers of at least two bytes each: the receiver takes a
+single byte as the register to read next. A higher limit means fewer
+transfers on a host that can take them.
+
+There is no baud, so the baud search and the baud options do nothing here.
+sofd configures the I2C port itself: UBX-CFG-PRT for port 0 with the settings
+the receiver reports, and on u-blox 9 and later the I2C keys
+(`CFG-I2COUTPROT`, `CFG-MSGOUT-*_I2C`). The UARTs are left as they are.
+
+At 100 kHz the bus carries about 9 kB/s in 16-byte transfers, plenty for the
+messages sofd enables. With [serial timing](#serial-timing) the start of an
+epoch's output is only seen at the next poll and after its first bytes are
+read, 2 to 40 ms later than on a UART at 100 kHz, and that much less exact.
+With pulses that does not matter.
+sofd gives up on the receiver after a second without an answer and opens it
+again with a backoff, as when a tty disappears. Nothing locks an I2C bus, so
+make sure no other program talks to the receiver's address.
 
 #### Without pulses
 

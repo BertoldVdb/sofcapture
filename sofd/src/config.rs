@@ -109,11 +109,16 @@ impl Default for Gnss {
 }
 
 /// A receiver without a sofgnss board. Unset options fall back to `gnss.defaults`.
-/// Without `tty` these are the options of the USB module of that name.
+/// Without `tty` and `i2c` these are the options of the USB module of that name.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Receiver {
     pub tty: String,
+    /// An I2C bus device instead of a tty, with the receiver at `i2c_addr` (0x42).
+    pub i2c: String,
+    pub i2c_addr: Option<u8>,
+    /// Most bytes per I2C transfer (16).
+    pub i2c_max_transfer: Option<usize>,
     /// A /dev/pps device, or `pps_gpio`: a Raspberry Pi GPIO polled around each pulse.
     /// Neither: no pulses.
     pub pps: Option<String>,
@@ -135,6 +140,11 @@ pub struct Receiver {
 impl Receiver {
     fn has_pulses(&self) -> bool {
         self.pps.is_some() || self.pps_gpio.is_some()
+    }
+
+    /// Named by a tty or an I2C bus, not a USB module's options.
+    pub fn is_wired(&self) -> bool {
+        !self.tty.is_empty() || !self.i2c.is_empty()
     }
 
     fn options(&self) -> BoardOptions {
@@ -346,8 +356,21 @@ impl Config {
                 anyhow::bail!("gnss.receivers.{name}: also a board in gnss.boards");
             }
             let pulses = r.has_pulses();
-            if r.tty.is_empty() && pulses {
-                anyhow::bail!("gnss.receivers.{name}: pps and pps_gpio need a tty (without one these are a USB module's options)");
+            if !r.is_wired() && pulses {
+                anyhow::bail!("gnss.receivers.{name}: pps and pps_gpio need a tty or i2c (without one these are a USB module's options)");
+            }
+            if !r.tty.is_empty() && !r.i2c.is_empty() {
+                anyhow::bail!("gnss.receivers.{name}: give tty or i2c, not both");
+            }
+            if r.i2c.is_empty() && (r.i2c_addr.is_some() || r.i2c_max_transfer.is_some()) {
+                anyhow::bail!("gnss.receivers.{name}: i2c_addr and i2c_max_transfer need i2c");
+            }
+            if r.i2c_addr.is_some_and(|a| !(0x08..=0x77).contains(&a)) {
+                anyhow::bail!("gnss.receivers.{name}.i2c_addr must be 8..119 (0x08..0x77)");
+            }
+            // A lone trailing byte must be avoidable, and i2c-dev takes 8192 per message.
+            if r.i2c_max_transfer.is_some_and(|m| !(4..=8192).contains(&m)) {
+                anyhow::bail!("gnss.receivers.{name}.i2c_max_transfer must be 4..8192");
             }
             if (r.pps.is_some() && r.pps_gpio.is_some()) || r.pps.as_ref().is_some_and(|p| p.is_empty()) {
                 anyhow::bail!("gnss.receivers.{name}: give at most one of pps or pps_gpio");
@@ -503,6 +526,9 @@ mod tests {
         assert_eq!(c.gnss.receivers["ttyS0"].pps.as_deref(), Some("/dev/pps0"));
         let c = Config::parse(r#"{"gnss":{"receivers":{"g":{"tty":"/dev/ttyAMA3","pps_gpio":20}}}}"#).unwrap();
         assert_eq!(c.gnss.receivers["g"].pps_gpio, Some(20));
+        let c = Config::parse(r#"{"gnss":{"receivers":{"i":{"i2c":"/dev/i2c-1","i2c_addr":67,"i2c_max_transfer":32,"pps_gpio":20}}}}"#).unwrap();
+        let r = &c.gnss.receivers["i"];
+        assert_eq!((r.i2c.as_str(), r.i2c_addr, r.i2c_max_transfer, r.is_wired()), ("/dev/i2c-1", Some(67), Some(32), true));
         // Without pulses, and the options of a USB module.
         let c = Config::parse(
             r#"{"gnss":{"usb_receivers":"all","defaults":{"chrony":"/run/c.sock"},
@@ -550,6 +576,11 @@ mod tests {
             r#"{"gnss":{"defaults":{"constellations":[]}}}"#,
             r#"{"gnss":{"receivers":{"a":{"pps":"/dev/pps0"}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":""}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","i2c":"/dev/i2c-1"}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","i2c_addr":66}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"i2c_max_transfer":16}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"i2c":"/dev/i2c-1","i2c_addr":3}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"i2c":"/dev/i2c-1","i2c_max_transfer":3}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":"/dev/pps0","serial_delay_ns":0}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"serial_delay_ns":-1}}}}"#,
             r#"{"gnss":{"defaults":{"serial_delay_ns":2000000000}}}"#,

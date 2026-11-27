@@ -44,6 +44,8 @@
     "receivers": {
       // "ttyS0": { "tty": "/dev/ttyS0", "pps": "/dev/pps0", "chrony": "/run/chrony.ttyS0.sock" },
       // "pps_gpio": 18 instead of "pps": sofd polls the Raspberry Pi GPIO itself (±0.2 us)
+      // A u-blox receiver on an I2C bus instead of a tty (README)
+      // "gps": { "i2c": "/dev/i2c-1", "pps_gpio": 18 },   // also "i2c_addr": 66, "i2c_max_transfer": 16
       // Options of a USB module (no tty), here its own serial_delay_ns
       // "usb-1-1.3": { "serial_delay_ns": 45000000 },
     },

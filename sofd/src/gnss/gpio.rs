@@ -19,6 +19,8 @@ const WINDOW_NS: Ns = 300_000;
 const MAX_MISSES: u32 = 3;
 /// Between reads while searching for the first edge.
 const SEARCH_STEP_NS: i64 = 20_000;
+/// SCHED_FIFO priority without `sampler.rt_prio`.
+const DEFAULT_PRIO: i32 = 60;
 
 /// A rising edge: raw and realtime clock in the middle of the reads around it.
 #[derive(Debug, Clone, Copy)]
@@ -73,7 +75,7 @@ pub struct Poller {
 }
 
 impl Poller {
-    pub fn start(pin: u8) -> io::Result<Self> {
+    pub fn start(pin: u8, rt_prio: Option<i32>) -> io::Result<Self> {
         if pin > 53 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("GPIO {pin} does not exist")));
         }
@@ -81,7 +83,8 @@ impl Poller {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let thread = std::thread::Builder::new().name(format!("pps-gpio{pin}")).spawn(move || run(&regs, pin, &tx, &s))?;
+        let prio = rt_prio.unwrap_or(DEFAULT_PRIO);
+        let thread = std::thread::Builder::new().name(format!("pps-gpio{pin}")).spawn(move || run(&regs, pin, prio, &tx, &s))?;
         Ok(Self { edges: rx, stop, thread: Some(thread) })
     }
 
@@ -128,9 +131,9 @@ fn sleep_until_raw(raw: Ns) {
     clock::sleep_until_mono(mono);
 }
 
-fn run(regs: &Regs, pin: u8, out: &Sender<Edge>, stop: &AtomicBool) {
-    if let Err(e) = crate::sampler::set_fifo(60) {
-        warn!("pps gpio{pin}: no SCHED_FIFO ({e}); edges may be lost to preemption");
+fn run(regs: &Regs, pin: u8, prio: i32, out: &Sender<Edge>, stop: &AtomicBool) {
+    if let Err(e) = crate::sampler::set_fifo(prio) {
+        warn!("pps gpio{pin}: no SCHED_FIFO priority {prio} ({e}); edges may be lost to preemption");
     }
     pin_to_last_cpu();
     let mut predicted: Option<Ns> = None;

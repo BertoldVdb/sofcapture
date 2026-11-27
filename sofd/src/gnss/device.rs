@@ -1,4 +1,5 @@
-//! The tty of a sofgnss board and the thread that runs its session.
+//! The tty of a sofgnss board, or the tty or I2C bus of a receiver, and the thread
+//! that runs its session.
 
 use super::gpio::Poller;
 use super::pps::Pps;
@@ -8,7 +9,7 @@ use super::{Feed, Hub};
 use crate::clock::{self, Ns};
 use crate::daemon::{BoardOut, Msg};
 use anyhow::{Context, Result};
-use log::info;
+use log::{info, warn};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -162,6 +163,202 @@ impl Port for Tty {
     }
 }
 
+/// u-blox receivers answer at this address unless set up otherwise.
+pub const I2C_ADDR: u8 = 0x42;
+/// Most bytes in one I2C transfer unless configured: some hosts take no more.
+pub const I2C_MAX_TRANSFER: usize = 16;
+/// The receiver is a slave, so its output is asked for this often.
+const I2C_POLL_MS: u64 = 10;
+/// Most bytes taken per poll, so pulses and the session are not kept waiting.
+const I2C_READ_BYTES: usize = 256;
+/// Polls that may fail in a row (the receiver does not answer while busy).
+const I2C_MAX_FAILS: u32 = 100;
+const I2C_WRITE_TRIES: u32 = 3;
+/// Number of bytes waiting, high byte first, then the stream itself.
+const REG_AVAILABLE: u8 = 0xFD;
+const REG_STREAM: u8 = 0xFF;
+
+/// One I2C transaction with the receiver: a write, then a read, either may be empty.
+trait Bus {
+    fn transfer(&mut self, write: &[u8], read: &mut [u8]) -> io::Result<()>;
+}
+
+struct I2cDev {
+    fd: OwnedFd,
+    addr: u16,
+}
+
+#[repr(C)]
+struct I2cMsg {
+    addr: u16,
+    flags: u16,
+    len: u16,
+    buf: *mut u8,
+}
+
+#[repr(C)]
+struct I2cRdwr {
+    msgs: *mut I2cMsg,
+    nmsgs: u32,
+}
+
+const I2C_RDWR: u32 = 0x0707;
+const I2C_M_RD: u16 = 1;
+
+impl Bus for I2cDev {
+    fn transfer(&mut self, write: &[u8], read: &mut [u8]) -> io::Result<()> {
+        let mut msgs = vec![];
+        if !write.is_empty() {
+            // The kernel only reads a write message's buffer.
+            msgs.push(I2cMsg { addr: self.addr, flags: 0, len: write.len() as u16, buf: write.as_ptr().cast_mut() });
+        }
+        if !read.is_empty() {
+            msgs.push(I2cMsg { addr: self.addr, flags: I2C_M_RD, len: read.len() as u16, buf: read.as_mut_ptr() });
+        }
+        let mut data = I2cRdwr { msgs: msgs.as_mut_ptr(), nmsgs: msgs.len() as u32 };
+        // SAFETY: the messages point at buffers of their lengths, alive for the call.
+        check(unsafe { libc::ioctl(self.fd.as_raw_fd(), I2C_RDWR as _, &mut data) })
+    }
+}
+
+/// A u-blox receiver on an I2C bus (DDC). Its output is a byte stream read from
+/// one register, the same frames as on a UART.
+struct I2c<B = I2cDev> {
+    bus: B,
+    max: usize,
+    fails: u32,
+    /// First write error; ends the session.
+    err: Option<io::Error>,
+}
+
+impl I2c {
+    fn open(path: &str, addr: u8, max: usize) -> io::Result<Self> {
+        let c = CString::new(path)?;
+        // SAFETY: valid C string; the fd is owned right away.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        check(fd)?;
+        // SAFETY: fd was just opened and is not owned elsewhere.
+        let bus = I2cDev { fd: unsafe { OwnedFd::from_raw_fd(fd) }, addr: addr.into() };
+        let mut i2c = Self { bus, max, fails: 0, err: None };
+        // Fails here if nothing answers at the address.
+        i2c.available()?;
+        Ok(i2c)
+    }
+}
+
+impl<B: Bus> I2c<B> {
+    fn available(&mut self) -> io::Result<usize> {
+        let mut n = [0u8; 2];
+        self.bus.transfer(&[REG_AVAILABLE], &mut n)?;
+        Ok(u16::from_be_bytes(n) as usize)
+    }
+
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = self.available()?.min(buf.len()).min(I2C_READ_BYTES);
+        let mut got = 0;
+        while got < want {
+            let n = (want - got).min(self.max);
+            self.bus.transfer(&[REG_STREAM], &mut buf[got..got + n])?;
+            got += n;
+        }
+        Ok(got)
+    }
+
+    /// What is waiting, or after a pause nothing. Err once the receiver stays away.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        match self.try_read(buf) {
+            Ok(n) if n > 0 => {
+                self.fails = 0;
+                return Ok(n);
+            }
+            Ok(_) => self.fails = 0,
+            Err(e) => {
+                self.fails += 1;
+                if self.fails > I2C_MAX_FAILS {
+                    return Err(e);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(I2C_POLL_MS));
+        Ok(0)
+    }
+
+    /// In transfers of at most `max` bytes and at least 2: the receiver takes a
+    /// single byte as the register to read next.
+    fn try_write(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let mut n = data.len().min(self.max);
+            if data.len() - n == 1 {
+                n -= 1;
+            }
+            let mut tries = 1;
+            while let Err(e) = self.bus.transfer(&data[..n], &mut []) {
+                if tries >= I2C_WRITE_TRIES {
+                    return Err(e);
+                }
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+}
+
+impl<B: Bus> Port for I2c<B> {
+    fn write(&mut self, data: &[u8]) {
+        if data.len() < 2 {
+            warn!("I2C: {} byte not sent, a transfer needs two", data.len());
+        } else if self.err.is_none() {
+            self.err = self.try_write(data).err();
+        }
+    }
+
+    fn set_baud(&mut self, _baud: u32) {}
+}
+
+/// How a receiver is connected.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wire {
+    Tty(String),
+    I2c { bus: String, addr: u8, max_transfer: usize },
+}
+
+impl std::fmt::Display for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Wire::Tty(p) => write!(f, "{p}"),
+            Wire::I2c { bus, addr, .. } => write!(f, "{bus} address {addr:#04x}"),
+        }
+    }
+}
+
+/// The byte stream of a board or receiver.
+enum Link {
+    Tty(Tty),
+    I2c(I2c),
+}
+
+impl Link {
+    /// Waits a moment for data; Err once the device is gone.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Link::Tty(t) => t.read(buf, POLL_MS),
+            Link::I2c(i) => i.read(buf),
+        }
+    }
+
+    fn port(&mut self) -> &mut dyn Port {
+        match self {
+            Link::Tty(t) => t,
+            Link::I2c(i) => i,
+        }
+    }
+}
+
 /// Where a board is plugged in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardInfo {
@@ -235,8 +432,8 @@ impl PulseSource {
     }
 }
 
-/// A receiver on a serial port or its own USB port. Its pulses, if any, come from a
-/// /dev/pps device or a polled GPIO.
+/// A receiver on a serial port, an I2C bus or its own USB port. Its pulses, if any,
+/// come from a /dev/pps device or a polled GPIO.
 pub struct Receiver {
     pub id: u64,
     worker: Worker,
@@ -252,7 +449,7 @@ impl Receiver {
 struct Io {
     name: String,
     id: u64,
-    tty: Tty,
+    link: Link,
     pps: Option<PulseSource>,
     /// Board sessions: their SOF tags.
     feed: Option<Arc<Feed>>,
@@ -282,7 +479,7 @@ pub fn spawn(info: BoardInfo, cfg: Config, hub: &Hub, out: &Sender<Msg>) -> Resu
     let feed = Arc::new(Feed::new(info.serial.clone()));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (h, c, fd) = (hub.clone(), info.controller.clone(), feed.clone());
-    let io = Io { name: info.serial.clone(), id, tty, pps: None, feed: Some(feed.clone()) };
+    let io = Io { name: info.serial.clone(), id, link: Link::Tty(tty), pps: None, feed: Some(feed.clone()) };
     let worker = start(io, cfg, out, move || {
         let mut hub = h.lock().unwrap();
         if hub.get(&c).is_some_and(|f| Arc::ptr_eq(f, &fd)) {
@@ -293,22 +490,29 @@ pub fn spawn(info: BoardInfo, cfg: Config, hub: &Hub, out: &Sender<Msg>) -> Resu
     Ok(Board { info, id, feed, worker })
 }
 
-pub fn spawn_receiver(name: &str, tty: &str, pps: Option<&PpsSpec>, cfg: Config, out: &Sender<Msg>) -> Result<Receiver> {
-    let t = Tty::open(tty, cfg.initial_baud).with_context(|| format!("opening {tty}"))?;
+/// `rt_prio` is for the GPIO poller.
+pub fn spawn_receiver(name: &str, wire: &Wire, pps: Option<&PpsSpec>, rt_prio: Option<i32>, cfg: Config, out: &Sender<Msg>) -> Result<Receiver> {
+    let link = match wire {
+        Wire::Tty(tty) => Link::Tty(Tty::open(tty, cfg.initial_baud).with_context(|| format!("opening {tty}"))?),
+        Wire::I2c { bus, addr, max_transfer } => {
+            Link::I2c(I2c::open(bus, *addr, *max_transfer).with_context(|| format!("opening {wire}"))?)
+        }
+    };
     let p = match pps {
         Some(PpsSpec::Device(path)) => Some(PulseSource::Device(Pps::open(path).with_context(|| format!("opening {path}"))?)),
-        Some(PpsSpec::Gpio(n)) => Some(PulseSource::Gpio(Poller::start(*n).with_context(|| format!("polling GPIO {n}"))?)),
+        Some(PpsSpec::Gpio(n)) => Some(PulseSource::Gpio(Poller::start(*n, rt_prio).with_context(|| format!("polling GPIO {n}"))?)),
         None => None,
     };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let io = Io { name: name.into(), id, tty: t, pps: p, feed: None };
+    let io = Io { name: name.into(), id, link, pps: p, feed: None };
     let timing = match (pps, cfg.serial_delay_ns) {
         (Some(p), _) => format!("pulses from {p}"),
         (None, Some(d)) => format!("no pulses, epochs dated by their output ({} ms delay)", d / 1_000_000),
         (None, None) => "no pulses, data only".into(),
     };
-    let worker = start(io, Config { plain: true, pps: pps.is_some(), ..cfg }, out, || {})?;
-    info!("{name}: receiver on {tty}, {timing}");
+    let i2c = matches!(wire, Wire::I2c { .. });
+    let worker = start(io, Config { plain: true, pps: pps.is_some(), i2c, ..cfg }, out, || {})?;
+    info!("{name}: receiver on {wire}, {timing}");
     Ok(Receiver { id, worker })
 }
 
@@ -351,7 +555,7 @@ fn run(mut io: Io, cfg: Config, tx: &mpsc::Receiver<Vec<u8>>, out: &Sender<Msg>,
     let mut pulses = Pulses { last_rx: clock::realtime(), recent: VecDeque::new() };
     let send = |m: BoardOut| out.send(Msg::Board { serial: io.name.clone(), id: io.id, out: m }).is_ok();
     while !stop.load(Ordering::Relaxed) {
-        let n = match io.tty.read(&mut buf, POLL_MS) {
+        let n = match io.link.read(&mut buf) {
             Ok(n) => n,
             Err(e) => return Some(e.to_string()),
         };
@@ -364,24 +568,24 @@ fn run(mut io: Io, cfg: Config, tx: &mpsc::Receiver<Vec<u8>>, out: &Sender<Msg>,
         // An edge after this read: its bytes came first.
         let bytes_first = edge.is_none_or(|(t, _)| t >= read_at);
         if bytes_first && n > 0 {
-            session.on_bytes(&buf[..n], now, &mut io.tty, &mut o);
+            session.on_bytes(&buf[..n], now, io.link.port(), &mut o);
         }
         if let Some((t, raw)) = edge {
             let (tick, idle) = pulses.pulse(t, raw, read_at, bytes_first, n);
             session.on_pulse(tick, idle, now, &mut o);
         }
         if !bytes_first && n > 0 {
-            session.on_bytes(&buf[..n], now, &mut io.tty, &mut o);
+            session.on_bytes(&buf[..n], now, io.link.port(), &mut o);
         }
         if n > 0 {
             pulses.last_rx = read_at;
         }
         while let Ok(data) = tx.try_recv() {
             if session.accepts_tx() {
-                io.tty.write(&data);
+                io.link.port().write(&data);
             }
         }
-        session.on_tick(now, &mut io.tty, &mut o);
+        session.on_tick(now, io.link.port(), &mut o);
         for t in o.tags.drain(..) {
             if let Some(f) = &io.feed {
                 f.push(t);
@@ -429,6 +633,102 @@ fn run(mut io: Io, cfg: Config, tx: &mpsc::Receiver<Vec<u8>>, out: &Sender<Msg>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receiver's side of the bus: an output stream and what was written.
+    #[derive(Default)]
+    struct FakeBus {
+        stream: VecDeque<u8>,
+        written: Vec<Vec<u8>>,
+        reg: u8,
+        /// Transfers that fail before one works.
+        fail: u32,
+        largest: usize,
+    }
+
+    impl Bus for FakeBus {
+        fn transfer(&mut self, write: &[u8], read: &mut [u8]) -> io::Result<()> {
+            if self.fail > 0 {
+                self.fail -= 1;
+                return Err(io::Error::from_raw_os_error(libc::EREMOTEIO));
+            }
+            self.largest = self.largest.max(write.len()).max(read.len());
+            match write {
+                [] => {}
+                [reg] => self.reg = *reg,
+                data => self.written.push(data.to_vec()),
+            }
+            for b in read {
+                *b = match self.reg {
+                    REG_AVAILABLE => (self.stream.len() >> 8) as u8,
+                    0xFE => self.stream.len() as u8,
+                    _ => self.stream.pop_front().unwrap_or(0xFF),
+                };
+                self.reg = self.reg.saturating_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_i2c(max: usize) -> I2c<FakeBus> {
+        I2c { bus: FakeBus::default(), max, fails: 0, err: None }
+    }
+
+    #[test]
+    fn i2c_reads_what_is_waiting_in_small_transfers() {
+        let mut i = fake_i2c(16);
+        let mut buf = [0u8; 4096];
+        assert_eq!(i.read(&mut buf).unwrap(), 0);
+        let data: Vec<u8> = (0..600).map(|n| n as u8).collect();
+        i.bus.stream.extend(&data);
+        let mut got: Vec<u8> = vec![];
+        while got.len() < data.len() {
+            let n = i.read(&mut buf).unwrap();
+            assert!(n > 0 && n <= I2C_READ_BYTES);
+            got.extend(&buf[..n]);
+        }
+        assert_eq!(got, data);
+        assert_eq!(i.bus.largest, 16);
+        // Nothing waiting: no filler bytes are taken for data.
+        assert_eq!(i.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn i2c_writes_never_end_in_a_single_byte() {
+        for len in 2..70 {
+            let mut i = fake_i2c(16);
+            let data: Vec<u8> = (0..len).map(|n| n as u8).collect();
+            i.write(&data);
+            assert!(i.err.is_none());
+            assert!(i.bus.written.iter().all(|w| (2..=16).contains(&w.len())), "{len}: {:?}", i.bus.written);
+            assert_eq!(i.bus.written.concat(), data);
+        }
+        // 17 bytes: 15 and 2, not 16 and 1.
+        let mut i = fake_i2c(16);
+        i.write(&[0; 17]);
+        assert_eq!(i.bus.written.iter().map(Vec::len).collect::<Vec<_>>(), [15, 2]);
+        // A single byte would only move the read register.
+        i.write(&[0xB5]);
+        assert_eq!(i.bus.written.len(), 2);
+    }
+
+    #[test]
+    fn i2c_rides_out_a_busy_receiver() {
+        let mut i = fake_i2c(16);
+        let mut buf = [0u8; 64];
+        i.bus.stream.extend([1, 2, 3]);
+        i.bus.fail = 5;
+        let mut polls = 0;
+        while i.read(&mut buf).unwrap() == 0 {
+            polls += 1;
+        }
+        assert_eq!((polls, &buf[..3]), (5, &[1, 2, 3][..]));
+        // A write is tried again, and a receiver that stays away ends the session.
+        i.bus.fail = 2;
+        i.write(&[1, 2, 3, 4]);
+        assert!(i.err.is_none() && i.bus.written == [[1, 2, 3, 4]]);
+        i.bus.fail = u32::MAX;
+        assert!((0..=I2C_MAX_FAILS).any(|_| i.read(&mut buf).is_err()));
+    }
 
     #[test]
     fn pulse_idle_time() {

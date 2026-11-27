@@ -85,6 +85,8 @@ pub struct Config {
     pub pps: bool,
     /// Plain mode: the port is the receiver's own USB port.
     pub usb: bool,
+    /// Plain mode: the receiver is on an I2C bus. No baud there.
+    pub i2c: bool,
     /// Plain mode without pulses: date each epoch by the start of its output, this much
     /// after the epoch.
     pub serial_delay_ns: Option<Ns>,
@@ -113,6 +115,7 @@ impl Default for Config {
             plain: false,
             pps: true,
             usb: false,
+            i2c: false,
             serial_delay_ns: None,
             constellations: None,
             frames: true,
@@ -722,6 +725,9 @@ impl Session {
     /// power-on baud, then the other standard rates.
     fn bauds(&self) -> Vec<u32> {
         let mut b = vec![self.cfg.baud];
+        if self.cfg.i2c {
+            return b;
+        }
         for r in [self.cfg.initial_baud].into_iter().chain(SEARCH_BAUDS) {
             if !b.contains(&r) {
                 b.push(r);
@@ -764,6 +770,7 @@ impl Session {
             let p = self.polled_port.as_ref().map_or(ubx::PORT_UART1, |p| p[0]);
             let p = match p {
                 _ if self.cfg.usb => ubx::PORT_USB,
+                _ if self.cfg.i2c => ubx::PORT_I2C,
                 ubx::PORT_UART2 | ubx::PORT_USB => p,
                 _ => ubx::PORT_UART1,
             };
@@ -777,8 +784,8 @@ impl Session {
                 let items: Vec<(u32, u32)> = ubx::Constellation::ALL.iter().map(|g| (g.signal_key(), c.contains(g) as u32)).collect();
                 Step { pause: true, ..Step::optional(ubx::valset_ram(&items), ubx::CFG_VALSET, "constellations".into()) }
             });
-            // USB has no baud, and the UART's is not ours to change.
-            let baud = (p != ubx::PORT_USB).then(|| Step::required(ubx::valset_ram(&[(ubx::key::uart_baud(p), target)]), None));
+            // USB and I2C have no baud, and the UART's is not ours to change.
+            let baud = (p != ubx::PORT_USB && p != ubx::PORT_I2C).then(|| Step::required(ubx::valset_ram(&[(ubx::key::uart_baud(p), target)]), None));
             gnss.into_iter()
                 .chain([
                     Step::required(ubx::valset_ram(&items), Some(ubx::CFG_VALSET)),
@@ -789,7 +796,11 @@ impl Session {
         } else {
             let mut s: Vec<Step> = ubx::ENABLED.iter().map(|&id| Step::required(ubx::cfg_msg(id, 1), Some(ubx::CFG_MSG))).collect();
             s.extend(diag.iter().map(|&(id, r)| Step::optional(ubx::cfg_msg(id, r), ubx::CFG_MSG, ubx_name(id))));
-            s.push(Step::required(ubx::cfg_prt(self.polled_port.as_deref(), target), None));
+            // On I2C only with the polled settings: they hold the receiver's address.
+            let polled = self.polled_port.as_deref();
+            if !self.cfg.i2c || polled.is_some_and(|p| p[0] == ubx::PORT_I2C) {
+                s.push(Step::required(ubx::cfg_prt(polled, target), None));
+            }
             s
         };
         let ignored = (self.cfg.constellations.is_some() && !ver.uses_valset())
@@ -810,7 +821,7 @@ impl Session {
         let Rx::Configure { steps, since, tries, sends } = &mut self.rx else { return };
         let pause = steps.remove(0).pause;
         if steps.is_empty() {
-            // No baud change at the end (USB).
+            // No baud change at the end (USB, I2C).
             self.rx = Rx::Switch { since: now };
             return;
         }
@@ -941,7 +952,9 @@ impl Session {
                 if now - *since >= PROBE_WAIT {
                     let next = (*idx + 1) % bauds.len();
                     self.enter_probe(next, now, port);
-                    if next == 0 {
+                    if next == 0 && self.cfg.i2c {
+                        self.status("probing", Some("no receiver data on I2C".into()), out);
+                    } else if next == 0 {
                         let list: Vec<String> = bauds.iter().map(u32::to_string).collect();
                         self.status("probing", Some(format!("no receiver data at {} baud", list.join(", "))), out);
                     }
@@ -1082,6 +1095,8 @@ mod tests {
         valsets: Vec<i64>,
         /// On its own USB port: no baud, and USB configuration keys.
         usb: bool,
+        /// On I2C: no baud, I2C keys, and the baud bytes of CFG-PRT are reserved.
+        i2c: bool,
         /// A VALSET changed the UART1 baud.
         uart_baud_set: bool,
         /// Plain: false sends no pulses.
@@ -1128,14 +1143,23 @@ mod tests {
                 nak_signals: false,
                 valsets: vec![],
                 usb: false,
+                i2c: false,
                 uart_baud_set: false,
                 pps: true,
                 late: None,
             }
         }
 
+        fn port(&self) -> u8 {
+            match (self.usb, self.i2c) {
+                (true, _) => ubx::PORT_USB,
+                (_, true) => ubx::PORT_I2C,
+                _ => ubx::PORT_UART1,
+            }
+        }
+
         fn same_baud(&self) -> bool {
-            self.usb || self.host_baud == self.rx_baud
+            self.usb || self.i2c || self.host_baud == self.rx_baud
         }
 
         fn gps(&mut self, bytes: &[u8]) {
@@ -1169,8 +1193,10 @@ mod tests {
                 ubx::CFG_PRT if self.gen9 => self.ack(id, false),
                 ubx::CFG_PRT if p.is_empty() => {
                     let mut c = vec![0u8; 20];
-                    c[0] = if self.usb { ubx::PORT_USB } else { ubx::PORT_UART1 };
-                    c[8..12].copy_from_slice(&self.rx_baud.to_le_bytes());
+                    c[0] = self.port();
+                    if !self.i2c {
+                        c[8..12].copy_from_slice(&self.rx_baud.to_le_bytes());
+                    }
                     c[12] = 7;
                     c[14] = self.ubx_out as u8 | (self.nmea_out as u8) << 1;
                     self.gps(&ubx::frame(ubx::CFG_PRT, &c));
@@ -1178,8 +1204,11 @@ mod tests {
                 }
                 ubx::CFG_PRT => {
                     self.ack(id, true);
+                    assert_eq!(p[0], self.port());
                     // The USB port ignores the baud.
-                    if !self.usb {
+                    if self.i2c {
+                        assert_eq!(p[8..12], [0; 4], "reserved on I2C");
+                    } else if !self.usb {
                         self.rx_baud = u32::from_le_bytes(p[8..12].try_into().unwrap());
                     }
                     self.ubx_out = p[14] & 1 != 0;
@@ -1223,13 +1252,13 @@ mod tests {
                     }
                     self.ack(id, true);
                     // Only the keys of the port it is on change its output.
-                    let port = if self.usb { ubx::PORT_USB } else { ubx::PORT_UART1 };
+                    let port = self.port();
                     for (k, v) in items {
                         if signal(k) {
                             self.signals.insert(k, v);
                         }
                         match k {
-                            0x4052_0001 if self.usb => self.uart_baud_set = true,
+                            0x4052_0001 if self.usb || self.i2c => self.uart_baud_set = true,
                             0x4052_0001 => self.rx_baud = v,
                             k if k == ubx::key::out_ubx(port) => self.ubx_out = v != 0,
                             k if k == ubx::key::out_nmea(port) => self.nmea_out = v != 0,
@@ -1696,6 +1725,41 @@ mod tests {
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
         // Only the USB keys turn its NMEA off and the messages on.
         assert_eq!((r.fake.nmea_out, r.fake.enabled.len(), r.fake.uart_baud_set), (false, 3, false));
+    }
+
+    /// A receiver on I2C with pulses.
+    fn on_i2c(gen9: bool) -> Run {
+        let mut f = Fake::new(9600, gen9, true);
+        (f.plain, f.i2c) = (true, true);
+        Run::with(Config { plain: true, i2c: true, ..Config::default() }, f)
+    }
+
+    #[test]
+    fn i2c_receiver_is_set_up_without_a_baud() {
+        for gen9 in [false, true] {
+            let mut r = on_i2c(gen9);
+            r.for_secs(20);
+            assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
+            assert!(r.session.locked);
+            // The I2C port's own settings: NMEA off, the messages on.
+            assert_eq!((r.fake.nmea_out, r.fake.ubx_out, r.fake.uart_baud_set), (false, true, false));
+            assert!(r.fake.enabled.len() >= 3);
+            // No baud search: the fake's 9600 never mattered.
+            assert_eq!(r.fake.host_baud, 38_400);
+            assert_eq!(r.states().iter().filter(|s| *s == "probing").count(), 1);
+            let accepted = r.out.events.iter().filter(|e| e["event"] == "gnss_pps" && e["accepted"] == true).count();
+            assert!(accepted > 10, "{:?}", r.out.events);
+        }
+    }
+
+    #[test]
+    fn silent_i2c_receiver_is_reported_as_such() {
+        let mut f = Fake::new(9600, false, true);
+        (f.plain, f.i2c, f.answers, f.nmea_out) = (true, true, false, false);
+        let mut r = Run::with(Config { plain: true, i2c: true, ..Config::default() }, f);
+        r.for_secs(20);
+        assert_eq!(r.session.state(), "probing");
+        assert!(r.out.events.iter().any(|e| e["message"] == "no receiver data on I2C"));
     }
 
     #[test]

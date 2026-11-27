@@ -190,7 +190,8 @@ struct Slot {
 /// A receiver on a serial port or its own USB port, with its pulses, if any, on
 /// /dev/pps or a polled GPIO.
 struct RecvSlot {
-    tty: String,
+    /// A tty or an I2C bus.
+    wire: device::Wire,
     pps: Option<device::PpsSpec>,
     /// For the status: the pulse source, empty without one.
     pps_name: String,
@@ -221,8 +222,19 @@ fn pps_spec(r: &config::Receiver) -> Option<device::PpsSpec> {
     }
 }
 
+fn wire(r: &config::Receiver) -> device::Wire {
+    if r.i2c.is_empty() {
+        return device::Wire::Tty(r.tty.clone());
+    }
+    device::Wire::I2c {
+        bus: r.i2c.clone(),
+        addr: r.i2c_addr.unwrap_or(device::I2C_ADDR),
+        max_transfer: r.i2c_max_transfer.unwrap_or(device::I2C_MAX_TRANSFER),
+    }
+}
+
 impl RecvSlot {
-    fn new(name: &str, tty: String, pps: Option<device::PpsSpec>, usb: Option<String>, now: Instant) -> Self {
+    fn new(name: &str, wire: device::Wire, pps: Option<device::PpsSpec>, usb: Option<String>, now: Instant) -> Self {
         let (unc, source) = match &pps {
             Some(device::PpsSpec::Gpio(_)) => (POLLED_PPS_UNC_NS, Source::HostPps),
             Some(device::PpsSpec::Device(_)) => (KERNEL_PPS_UNC_NS, Source::HostPps),
@@ -235,7 +247,7 @@ impl RecvSlot {
             None => String::new(),
         };
         Self {
-            tty,
+            wire,
             pps,
             pps_name,
             usb,
@@ -252,7 +264,10 @@ impl RecvSlot {
 
     /// Where it is, for its status.
     fn place(&self) -> Value {
-        let mut v = json!({"tty": self.tty, "pps": self.pps_name});
+        let mut v = match &self.wire {
+            device::Wire::Tty(tty) => json!({"tty": tty, "pps": self.pps_name}),
+            device::Wire::I2c { bus, addr, .. } => json!({"i2c": bus, "i2c_addr": addr, "pps": self.pps_name}),
+        };
         if let Some(port) = &self.usb {
             v["port"] = json!(port);
         }
@@ -355,12 +370,12 @@ impl Daemon {
     pub fn new(opts: Options, gnss: config::Gnss, tx: Sender<Msg>, mqtt: Option<Mqtt>, stdout: bool) -> Self {
         let usb_watch = uevent::watch().map_err(|e| warn!("{e:#}; scanning USB every second")).ok();
         let now = Instant::now();
-        // Entries without a tty are the options of USB modules, found later.
+        // Entries without a tty or I2C bus are the options of USB modules, found later.
         let receivers = gnss
             .receivers
             .iter()
-            .filter(|(_, r)| !r.tty.is_empty())
-            .map(|(n, r)| (n.clone(), RecvSlot::new(n, r.tty.clone(), pps_spec(r), None, now)))
+            .filter(|(_, r)| r.is_wired())
+            .map(|(n, r)| (n.clone(), RecvSlot::new(n, wire(r), pps_spec(r), None, now)))
             .collect();
         Self {
             opts,
@@ -1162,7 +1177,7 @@ impl Daemon {
             let b = self.gnss.receiver(&name);
             let r = &self.receivers[&name];
             let cfg = session::Config { usb: r.usb.is_some(), serial_delay_ns: b.serial_delay_ns.map(|d| d as Ns), ..session_config(&b) };
-            let result = device::spawn_receiver(&name, &r.tty, r.pps.as_ref(), cfg, &self.tx);
+            let result = device::spawn_receiver(&name, &r.wire, r.pps.as_ref(), self.opts.sampler.rt_prio, cfg, &self.tx);
             let r = self.receivers.get_mut(&name).unwrap();
             let place = r.place();
             match result {
@@ -1204,12 +1219,13 @@ impl Daemon {
         for (name, (tty, port)) in found {
             let r = self.receivers.entry(name.clone()).or_insert_with(|| {
                 info!("{name}: u-blox receiver on USB port {port}");
-                RecvSlot::new(&name, tty.clone(), None, Some(port.clone()), now)
+                RecvSlot::new(&name, device::Wire::Tty(tty.clone()), None, Some(port.clone()), now)
             });
             r.present = true;
             // Re-enumerated before the old session noticed.
-            if r.tty != tty || r.usb.as_ref() != Some(&port) {
-                (r.tty, r.usb, r.rx) = (tty, Some(port), None);
+            let wire = device::Wire::Tty(tty);
+            if r.wire != wire || r.usb.as_ref() != Some(&port) {
+                (r.wire, r.usb, r.rx) = (wire, Some(port), None);
                 r.clock.clear();
             }
         }
@@ -1563,6 +1579,7 @@ fn session_config(b: &config::Board) -> session::Config {
         plain: false,
         pps: true,
         usb: false,
+        i2c: false,
         serial_delay_ns: None,
         constellations: b.constellations.clone(),
         frames: b.frames,
