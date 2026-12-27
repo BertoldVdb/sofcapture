@@ -47,6 +47,8 @@ pub struct PpsDecision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     #[serde(skip)]
+    pub user_data: Vec<u8>,
+    #[serde(skip)]
     idx: u64,
 }
 
@@ -80,6 +82,7 @@ struct Pulse {
     tick: u64,
     rx_idle_ms: u32,
     label: Option<Ns>,
+    user_data: Vec<u8>,
 }
 
 pub struct Labeler {
@@ -176,6 +179,17 @@ impl Labeler {
     }
 
     pub fn on_pps(&mut self, tick: u64, rx_idle_ms: u32, decisions: &mut Vec<PpsDecision>, tags: &mut Vec<Tag>) {
+        self.on_pps_with_data(tick, rx_idle_ms, Vec::new(), decisions, tags);
+    }
+
+    pub fn on_pps_with_data(
+        &mut self,
+        tick: u64,
+        rx_idle_ms: u32,
+        user_data: Vec<u8>,
+        decisions: &mut Vec<PpsDecision>,
+        tags: &mut Vec<Tag>,
+    ) {
         self.idx += 1;
         let between = std::mem::take(&mut self.between);
         let label: Label = match (between.len(), self.source) {
@@ -188,7 +202,7 @@ impl Labeler {
         let fix_ok = matches!(self.fix, Some((true, i)) if self.idx - i <= FIX_MAX_AGE);
         let interval_ok =
             |a: &Pulse| ((tick.wrapping_sub(a.tick)) as f64 - self.tick_hz).abs() <= self.tick_hz * INTERVAL_TOL;
-        let cur = Pulse { idx: self.idx, tick, rx_idle_ms, label: None };
+        let cur = Pulse { idx: self.idx, tick, rx_idle_ms, label: None, user_data: Vec::new() };
 
         match self.source {
             Source::TimTp => {
@@ -211,6 +225,7 @@ impl Labeler {
                     qerr_ps: qerr,
                     accepted: reason.is_none(),
                     reason,
+                    user_data,
                     idx: self.idx,
                 };
                 self.prev = Some(Pulse { label: cand, ..cur });
@@ -243,11 +258,12 @@ impl Labeler {
                         qerr_ps: None,
                         accepted: reason.is_none(),
                         reason,
+                        user_data: p.user_data,
                         idx: p.idx,
                     };
                     self.decided(d, decisions, tags);
                 }
-                self.prev = Some(cur);
+                self.prev = Some(Pulse { user_data, ..cur });
             }
         }
     }

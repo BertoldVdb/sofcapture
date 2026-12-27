@@ -5,6 +5,7 @@ use super::gpio::Poller;
 use super::pps::Pps;
 use super::session::{Config, Output, Port, Session};
 use super::timing::MIN_IDLE_MS;
+use super::tlv::{self, InFrame};
 use super::{Feed, Hub};
 use crate::clock::{self, Ns};
 use crate::daemon::{BoardOut, Msg};
@@ -15,6 +16,7 @@ use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -490,6 +492,244 @@ pub fn spawn(info: BoardInfo, cfg: Config, hub: &Hub, out: &Sender<Msg>) -> Resu
     Ok(Board { info, id, feed, worker })
 }
 
+/// Virtual board over a TLV Unix stream socket (e.g. an `lpc4370sdr` bridged by `sdrserver`).
+pub fn spawn_tlv(
+    info: BoardInfo,
+    stream: UnixStream,
+    leftover: Vec<u8>,
+    tick_hz: u32,
+    platform: String,
+    cfg: Config,
+    hub: &Hub,
+    out: &Sender<Msg>,
+) -> Result<Board> {
+    let feed = Arc::new(Feed::new(info.serial.clone()));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (h, c, fd) = (hub.clone(), info.controller.clone(), feed.clone());
+    let cfg = Config {
+        tlv: true,
+        initial_tick_hz: tick_hz,
+        platform: Some(platform),
+        firmware: None,
+        ..cfg
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let (s, o) = (stop.clone(), out.clone());
+    let name = info.serial.clone();
+    let feed_for_thread = feed.clone();
+    let thread = std::thread::Builder::new().name(format!("gnss-{name}")).spawn(move || {
+        let reason = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_tlv(&name, id, stream, leftover, feed_for_thread, cfg, &rx, &o, &s)
+        }))
+        .unwrap_or_else(|_| Some("virtual board session panicked".into()));
+        {
+            let mut hub = h.lock().unwrap();
+            if hub.get(&c).is_some_and(|f| Arc::ptr_eq(f, &fd)) {
+                hub.remove(&c);
+            }
+        }
+        if let Some(r) = reason {
+            let _ = o.send(Msg::Board { serial: name, id, out: BoardOut::Ended(r) });
+        }
+    });
+    let worker = Worker { stop, tx, thread: Some(thread.context("starting virtual board thread")?) };
+    info!("{}: virtual board on {} ({}), controller {}", info.serial, info.tty, info.port, info.controller);
+    Ok(Board { info, id, feed, worker })
+}
+
+/// Non-blocking Unix stream implementing `Port` via `sofd` -> client TLV frames.
+struct TlvPort {
+    stream: UnixStream,
+    err: Option<io::Error>,
+}
+
+impl TlvPort {
+    fn read(&mut self, buf: &mut [u8], timeout_ms: i32) -> io::Result<usize> {
+        if let Some(e) = self.err.take() {
+            return Err(e);
+        }
+        let mut p = libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, timeout_ms) } < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted { Ok(0) } else { Err(e) };
+        }
+        if p.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket disconnected"));
+        }
+        if p.revents & libc::POLLIN == 0 {
+            if p.revents & libc::POLLHUP != 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed"));
+            }
+            return Ok(0);
+        }
+        // SAFETY: buf is valid for buf.len() bytes.
+        let n = unsafe { libc::read(self.stream.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "socket closed"));
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::WouldBlock { Ok(0) } else { Err(e) };
+        }
+        Ok(n as usize)
+    }
+
+    fn try_write_raw(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            // SAFETY: data is valid for data.len() bytes.
+            let n = unsafe { libc::write(self.stream.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+            if n >= 0 {
+                data = &data[n as usize..];
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+            let mut p = libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            if unsafe { libc::poll(&mut p, 1, 1000) } == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "write to virtual board timed out"));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_tlv(&mut self, tag: u8, payload: &[u8]) {
+        if self.err.is_some() {
+            return;
+        }
+        let mut rest = payload;
+        loop {
+            let chunk = rest.len().min(tlv::MAX_PAYLOAD);
+            let wire = tlv::encode(tag, &rest[..chunk]);
+            if let Err(e) = self.try_write_raw(&wire) {
+                self.err = Some(e);
+                return;
+            }
+            rest = &rest[chunk..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    fn send_pps_time(&mut self, tick: u64, utc_ns: i64, user_data: &[u8]) {
+        if self.err.is_some() {
+            return;
+        }
+        let wire = tlv::encode_pps_time(tick, utc_ns, user_data);
+        if let Err(e) = self.try_write_raw(&wire) {
+            self.err = Some(e);
+        }
+    }
+}
+
+impl Port for TlvPort {
+    fn write(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.send_tlv(tlv::TAG_UART_TX, data);
+        }
+    }
+
+    fn set_baud(&mut self, baud: u32) {
+        self.send_tlv(tlv::TAG_SET_BAUD, &baud.to_le_bytes());
+    }
+
+    fn set_div(&mut self, div: u32) {
+        self.send_tlv(tlv::TAG_SET_DIV, &div.to_le_bytes());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tlv(
+    name: &str,
+    id: u64,
+    stream: UnixStream,
+    leftover: Vec<u8>,
+    feed: Arc<Feed>,
+    cfg: Config,
+    tx: &mpsc::Receiver<Vec<u8>>,
+    out: &Sender<Msg>,
+    stop: &AtomicBool,
+) -> Option<String> {
+    let now = clock::raw();
+    let mut session = Session::new(cfg, String::new(), now);
+    let mut port = TlvPort { stream, err: None };
+    let mut dec = tlv::Decoder::new();
+    let mut buf = [0u8; 4096];
+    let mut o = Output::default();
+    let send = |m: BoardOut| out.send(Msg::Board { serial: name.to_string(), id, out: m }).is_ok();
+
+    let mut pending = leftover;
+    while !stop.load(Ordering::Relaxed) {
+        let frames = if !pending.is_empty() {
+            let chunk = std::mem::take(&mut pending);
+            match dec.push(&chunk) {
+                Ok(f) => f,
+                Err(e) => return Some(format!("TLV decode: {e}")),
+            }
+        } else {
+            match port.read(&mut buf, POLL_MS) {
+                Ok(0) => Vec::new(),
+                Ok(n) => match dec.push(&buf[..n]) {
+                    Ok(f) => f,
+                    Err(e) => return Some(format!("TLV decode: {e}")),
+                },
+                Err(e) => return Some(e.to_string()),
+            }
+        };
+        let now = clock::raw();
+        for frame in frames {
+            match frame {
+                InFrame::Hello(_) => {}
+                InFrame::UartRx(data) => session.on_bytes(&data, now, &mut port, &mut o),
+                InFrame::Pps { tick, rx_idle_ms, user_data } => {
+                    session.on_pulse_with_data(tick, rx_idle_ms, user_data, now, &mut o)
+                }
+                InFrame::Sof { tick, frame } => session.on_sof(tick, frame, now),
+                InFrame::TickRate(hz) => session.on_tick_rate(hz),
+            }
+        }
+        while let Ok(data) = tx.try_recv() {
+            if session.accepts_tx() {
+                port.write(&data);
+            }
+        }
+        session.on_tick(now, &mut port, &mut o);
+        for t in o.tags.drain(..) {
+            feed.push(t);
+        }
+        for (tick, utc_ns, user_data) in o.pps_times.drain(..) {
+            port.send_pps_time(tick, utc_ns, &user_data);
+        }
+        for ev in o.events.drain(..) {
+            let m = if ev["event"] == "gnss_status" {
+                let lock = if ev["locked"] == true { " locked" } else { "" };
+                let msg = ev.get("message").map_or(String::new(), |m| format!(" {m}"));
+                info!("{name}: {}{lock}{msg}", ev["state"]);
+                BoardOut::Status(ev)
+            } else if ev["event"] == "gnss_cal" {
+                BoardOut::Cal(ev)
+            } else if ev["event"] == "gnss_fix" {
+                BoardOut::Fix(ev)
+            } else {
+                BoardOut::Pps(ev)
+            };
+            if !send(m) {
+                return None;
+            }
+        }
+        for (kind, f) in o.frames.drain(..) {
+            if !send(BoardOut::Frame(kind, f)) {
+                return None;
+            }
+        }
+    }
+    None
+}
+
 /// `rt_prio` is for the GPIO poller.
 pub fn spawn_receiver(name: &str, wire: &Wire, pps: Option<&PpsSpec>, rt_prio: Option<i32>, cfg: Config, out: &Sender<Msg>) -> Result<Receiver> {
     let link = match wire {
@@ -744,5 +984,81 @@ mod tests {
         assert_eq!(p.realtime_of(tick), Some(3700 * ms));
         // A polled edge brings its raw time.
         assert_eq!(p.pulse(4700 * ms, Some(42), 4690 * ms, true, 0).0, 42);
+    }
+
+    #[test]
+    fn tlv_sends_pps_time_on_accepted_pulse() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let hub = Hub::default();
+        let info = BoardInfo {
+            serial: "test-tlv".into(),
+            tty: "unix:1-1.3".into(),
+            controller: "sim0".into(),
+            port: "1-1.3".into(),
+        };
+        let tick_hz = 1_000_000u32;
+        let _board = spawn_tlv(info, server, Vec::new(), tick_hz, "lpc4370sdr".into(), Config::default(), &hub, &tx).unwrap();
+
+        let mut send_nav_and_tp = |week: u16, tow_s: u32, qerr_ps: i32, tick: u64, cookie: &[u8]| {
+            let mut status = [0u8; 16];
+            status[4] = 3; // 3D fix
+            status[5] = 1; // gpsFixOk
+            let nav = crate::gnss::ubx::frame(crate::gnss::ubx::NAV_STATUS, &status);
+            let mut tp = [0u8; 16];
+            tp[0..4].copy_from_slice(&(tow_s * 1000).to_le_bytes());
+            tp[8..12].copy_from_slice(&qerr_ps.to_le_bytes());
+            tp[12..14].copy_from_slice(&week.to_le_bytes());
+            tp[14] = 0x03; // UTC timebase + UTC available
+            let tim_tp = crate::gnss::ubx::frame(crate::gnss::ubx::TIM_TP, &tp);
+            let mut wire = tlv::encode(tlv::TAG_UART_RX, &nav);
+            wire.extend(tlv::encode(tlv::TAG_UART_RX, &tim_tp));
+            let mut pps = Vec::with_capacity(12 + cookie.len());
+            pps.extend_from_slice(&tick.to_le_bytes());
+            pps.extend_from_slice(&200u32.to_le_bytes());
+            pps.extend_from_slice(cookie);
+            wire.extend(tlv::encode(tlv::TAG_PPS, &pps));
+            client.write_all(&wire).unwrap();
+        };
+
+        // Pulse 1 seeds prev; Pulse 2 is accepted and echoes TAG_PPS_TIME + opaque user_data.
+        let week = 2437u16;
+        let tow0 = 345_600u32;
+        send_nav_and_tp(week, tow0, 0, 1_000_000, b"pulse-1");
+        send_nav_and_tp(week, tow0 + 1, -3_000, 2_000_000, b"pulse-2-user-data");
+
+        let expected_utc = ((week as i64) * 604_800 + (tow0 as i64 + 1) + 315_964_800) * 1_000_000_000 + 3;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rx_buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let mut got = None;
+        while Instant::now() < deadline && got.is_none() {
+            match client.read(&mut tmp) {
+                Ok(n) if n > 0 => rx_buf.extend_from_slice(&tmp[..n]),
+                _ => {}
+            }
+            while rx_buf.len() >= tlv::HEADER_LEN {
+                let tag = rx_buf[0];
+                let len = u16::from_le_bytes([rx_buf[2], rx_buf[3]]) as usize;
+                if rx_buf.len() < tlv::HEADER_LEN + len {
+                    break;
+                }
+                let payload = rx_buf[tlv::HEADER_LEN..tlv::HEADER_LEN + len].to_vec();
+                rx_buf.drain(..tlv::HEADER_LEN + len);
+                if tag == tlv::TAG_PPS_TIME {
+                    assert!(payload.len() >= 16);
+                    let tick = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                    let utc = i64::from_le_bytes(payload[8..16].try_into().unwrap());
+                    got = Some((tick, utc, payload[16..].to_vec()));
+                }
+            }
+        }
+        assert_eq!(got, Some((2_000_000, expected_utc, b"pulse-2-user-data".to_vec())));
     }
 }

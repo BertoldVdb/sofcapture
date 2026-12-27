@@ -1,7 +1,8 @@
 //! The configuration file: HuJSON (JSON with comments and trailing commas).
 
+use crate::gnss::framer::ubx_checksum;
 use crate::gnss::session::SEARCH_BAUDS;
-use crate::gnss::ubx::Constellation;
+use crate::gnss::ubx::{self, Constellation, InitMessage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -93,6 +94,10 @@ pub struct Gnss {
     pub external: BTreeMap<String, External>,
     /// Receivers without a board, by name: on a serial port, or options for a USB module.
     pub receivers: BTreeMap<String, Receiver>,
+    /// Optional Unix stream socket for virtual TLV GNSS/SOF/PPS boards (e.g. `/run/sofd/gnss.sock`).
+    pub socket: Option<PathBuf>,
+    /// Group name for `gnss.socket` (mode 0660), e.g. `"plugdev"`.
+    pub socket_group: Option<String>,
 }
 
 impl Default for Gnss {
@@ -104,6 +109,8 @@ impl Default for Gnss {
             boards: BTreeMap::new(),
             external: BTreeMap::new(),
             receivers: BTreeMap::new(),
+            socket: None,
+            socket_group: None,
         }
     }
 }
@@ -131,6 +138,10 @@ pub struct Receiver {
     pub strict: Option<bool>,
     pub leap_seconds: Option<i8>,
     pub constellations: Option<Vec<Constellation>>,
+    #[serde(default, deserialize_with = "deserialize_ubx_valset")]
+    pub ubx_valset: Option<BTreeMap<u32, Option<u64>>>,
+    #[serde(default, deserialize_with = "deserialize_ubx_init")]
+    pub ubx_init: Option<Vec<InitMessage>>,
     pub frames: Option<bool>,
     pub fix: Option<bool>,
     #[serde(deserialize_with = "nullable")]
@@ -155,6 +166,8 @@ impl Receiver {
             strict: self.strict,
             leap_seconds: self.leap_seconds,
             constellations: self.constellations.clone(),
+            ubx_valset: self.ubx_valset.clone(),
+            ubx_init: self.ubx_init.clone(),
             frames: self.frames,
             fix: self.fix,
             chrony: self.chrony.clone(),
@@ -221,6 +234,12 @@ pub struct BoardOptions {
     pub strict: Option<bool>,
     pub leap_seconds: Option<i8>,
     pub constellations: Option<Vec<Constellation>>,
+    /// Extra u-blox 9/10 CFG-VALSET RAM items (`{"0x20910205": 1}`); `null` clears a default key.
+    #[serde(default, deserialize_with = "deserialize_ubx_valset")]
+    pub ubx_valset: Option<BTreeMap<u32, Option<u64>>>,
+    /// Extra UBX frames sent on open during configuration (gen 5–10).
+    #[serde(default, deserialize_with = "deserialize_ubx_init")]
+    pub ubx_init: Option<Vec<InitMessage>>,
     pub frames: Option<bool>,
     pub fix: Option<bool>,
     pub div: Option<u32>,
@@ -239,6 +258,181 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
     Option::<T>::deserialize(d).map(Some)
 }
 
+fn parse_u32_int(s: &str) -> Result<u32, String> {
+    let clean: String = s.chars().filter(|c| *c != '_' && !c.is_ascii_whitespace()).collect();
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex u32 {s:?}: {e}"))
+    } else {
+        clean.parse::<u32>().map_err(|e| format!("invalid u32 {s:?}: {e}"))
+    }
+}
+
+fn parse_u8_int(s: &str) -> Result<u8, String> {
+    let clean: String = s.chars().filter(|c| *c != '_' && !c.is_ascii_whitespace()).collect();
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).map_err(|e| format!("invalid hex byte {s:?}: {e}"))
+    } else if clean.len() == 2 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        u8::from_str_radix(&clean, 16).map_err(|e| format!("invalid hex byte {s:?}: {e}"))
+    } else {
+        clean.parse::<u8>().map_err(|e| format!("invalid byte {s:?}: {e}"))
+    }
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
+    let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != ':').collect();
+    if clean.len() % 2 != 0 {
+        return Err(format!("hex string {s:?} must have an even number of digits"));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let b = u8::from_str_radix(&clean[i..i + 2], 16).map_err(|e| format!("invalid hex in {s:?}: {e}"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn encode_valset_value(key: u32, raw: serde_json::Value) -> Result<Option<u64>, String> {
+    let size = ubx::valset_key_size(key).ok_or_else(|| format!("ubx_valset key 0x{key:08x} has invalid size nibble"))?;
+    let is_bit = ((key >> 28) & 7) == 1;
+    let check_u64 = |v: u64| -> Result<u64, String> {
+        let max = if is_bit {
+            1
+        } else {
+            match size {
+                1 => u8::MAX as u64,
+                2 => u16::MAX as u64,
+                4 => u32::MAX as u64,
+                _ => u64::MAX,
+            }
+        };
+        if v > max {
+            return Err(format!("ubx_valset 0x{key:08x}: value {v} out of range (max {max})"));
+        }
+        Ok(v)
+    };
+    let check_i64 = |v: i64| -> Result<u64, String> {
+        if v >= 0 {
+            return check_u64(v as u64);
+        }
+        if is_bit {
+            return Err(format!("ubx_valset 0x{key:08x}: 1-bit key cannot be negative ({v})"));
+        }
+        let min = match size {
+            1 => i8::MIN as i64,
+            2 => i16::MIN as i64,
+            4 => i32::MIN as i64,
+            _ => i64::MIN,
+        };
+        if v < min {
+            return Err(format!("ubx_valset 0x{key:08x}: signed value {v} out of range (min {min})"));
+        }
+        Ok(v as u64)
+    };
+    match raw {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Bool(b) => check_u64(u64::from(b)).map(Some),
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                check_u64(u).map(Some)
+            } else if let Some(i) = n.as_i64() {
+                check_i64(i).map(Some)
+            } else {
+                Err(format!("ubx_valset 0x{key:08x}: integer value expected, got {n}"))
+            }
+        }
+        serde_json::Value::String(s) => {
+            let clean: String = s.chars().filter(|c| *c != '_' && !c.is_ascii_whitespace()).collect();
+            let v = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).map_err(|e| format!("ubx_valset 0x{key:08x}: invalid hex {s:?}: {e}"))?
+            } else {
+                return Err(format!("ubx_valset 0x{key:08x}: expected integer, bool, null, or 0x hex string, got {s:?}"));
+            };
+            check_u64(v).map(Some)
+        }
+        other => Err(format!("ubx_valset 0x{key:08x}: expected integer, bool, null, or 0x hex string, got {other}")),
+    }
+}
+
+fn deserialize_ubx_valset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<u32, Option<u64>>>, D::Error> {
+    let raw: Option<BTreeMap<String, serde_json::Value>> = Option::deserialize(d)?;
+    let Some(map) = raw else { return Ok(None) };
+    let mut out = BTreeMap::new();
+    for (k_str, v_val) in map {
+        let key = parse_u32_int(&k_str).map_err(serde::de::Error::custom)?;
+        let val = encode_valset_value(key, v_val).map_err(serde::de::Error::custom)?;
+        if out.insert(key, val).is_some() {
+            return Err(serde::de::Error::custom(format!("ubx_valset lists key 0x{key:08x} twice")));
+        }
+    }
+    Ok(Some(out))
+}
+
+fn deserialize_ubx_init<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<InitMessage>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ByteVal {
+        Num(u8),
+        Str(String),
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Obj {
+        class: ByteVal,
+        id: ByteVal,
+        #[serde(default)]
+        payload: String,
+        #[serde(default)]
+        pause: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Hex(String),
+        Obj(Obj),
+    }
+    let raw: Option<Vec<Entry>> = Option::deserialize(d)?;
+    let Some(entries) = raw else { return Ok(None) };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Entry::Hex(s) => {
+                let frame = parse_hex_bytes(&s).map_err(serde::de::Error::custom)?;
+                if frame.len() < 8 || frame[0] != 0xB5 || frame[1] != 0x62 {
+                    return Err(serde::de::Error::custom(format!("ubx_init raw frame must start with b5 62 and be at least 8 bytes: {s:?}")));
+                }
+                let plen = u16::from_le_bytes([frame[4], frame[5]]) as usize;
+                if frame.len() != 8 + plen {
+                    return Err(serde::de::Error::custom(format!(
+                        "ubx_init frame length {} does not match UBX payload length {plen} (+8): {s:?}",
+                        frame.len()
+                    )));
+                }
+                let ck = ubx_checksum(&frame[2..frame.len() - 2]);
+                if frame[frame.len() - 2..] != ck {
+                    return Err(serde::de::Error::custom(format!("ubx_init frame has invalid UBX checksum: {s:?}")));
+                }
+                out.push(InitMessage { frame, pause: false });
+            }
+            Entry::Obj(o) => {
+                let class = match o.class {
+                    ByteVal::Num(n) => n,
+                    ByteVal::Str(s) => parse_u8_int(&s).map_err(serde::de::Error::custom)?,
+                };
+                let id = match o.id {
+                    ByteVal::Num(n) => n,
+                    ByteVal::Str(s) => parse_u8_int(&s).map_err(serde::de::Error::custom)?,
+                };
+                let payload = parse_hex_bytes(&o.payload).map_err(serde::de::Error::custom)?;
+                if payload.len() > u16::MAX as usize {
+                    return Err(serde::de::Error::custom("ubx_init payload exceeds 65535 bytes"));
+                }
+                out.push(InitMessage { frame: ubx::frame((class, id), &payload), pause: o.pause });
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Options of one board after merging.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Board {
@@ -252,6 +446,10 @@ pub struct Board {
     /// GPS minus UTC until the receiver knows it.
     pub leap_seconds: Option<i8>,
     pub constellations: Option<Vec<Constellation>>,
+    /// Extra u-blox 9/10 CFG-VALSET RAM items applied on open.
+    pub ubx_valset: BTreeMap<u32, u64>,
+    /// Extra UBX frames sent on open during configuration.
+    pub ubx_init: Vec<InitMessage>,
     pub frames: bool,
     /// Publish a fix per navigation epoch.
     pub fix: bool,
@@ -279,6 +477,26 @@ impl Gnss {
 
     fn merge(&self, serial: &str, b: BoardOptions) -> Board {
         let d = &self.defaults;
+        let mut ubx_valset = BTreeMap::new();
+        if let Some(dm) = &d.ubx_valset {
+            for (&k, &v) in dm {
+                if let Some(v) = v {
+                    ubx_valset.insert(k, v);
+                }
+            }
+        }
+        if let Some(bm) = &b.ubx_valset {
+            for (&k, &v) in bm {
+                match v {
+                    Some(v) => {
+                        ubx_valset.insert(k, v);
+                    }
+                    None => {
+                        ubx_valset.remove(&k);
+                    }
+                }
+            }
+        }
         Board {
             baud: b.baud.or(d.baud).unwrap_or(38_400),
             initial_baud: b.initial_baud.or(d.initial_baud).unwrap_or(9600),
@@ -286,6 +504,8 @@ impl Gnss {
             strict: b.strict.or(d.strict).unwrap_or(false),
             leap_seconds: b.leap_seconds.or(d.leap_seconds),
             constellations: b.constellations.or(d.constellations.clone()),
+            ubx_valset,
+            ubx_init: b.ubx_init.or(d.ubx_init.clone()).unwrap_or_default(),
             frames: b.frames.or(d.frames).unwrap_or(true),
             fix: b.fix.or(d.fix).unwrap_or(true),
             div: b.div.or(d.div),
@@ -601,6 +821,61 @@ mod tests {
             r#"{"gnss":{"boards":{"A1":{"div":1000001}}}}"#,
             r#"{"gnss":{"defaults":{"baud":12345}}}"#,
             r#"{"gnss":{"boards":{"A1":{"initial_baud":1200}}}}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ubx_valset_and_init_parsing() {
+        let c = Config::parse(
+            r#"{
+              "gnss": {
+                "defaults": {
+                  "ubx_valset": {
+                    "0x20910205": 1,
+                    "0x1031001F": true,
+                    "0x30050002": -50
+                  },
+                  "ubx_init": [
+                    { "class": "0x06", "id": "0x01", "payload": "01 22 01" },
+                    "b5 62 0a 04 00 00 0e 34"
+                  ]
+                },
+                "boards": {
+                  "A1": {
+                    "ubx_valset": { "0x20910205": null, "0x40050004": "0x000186a0" },
+                    "ubx_init": []
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let def = c.gnss.board("OTHER");
+        assert_eq!(def.ubx_valset.get(&0x2091_0205), Some(&1));
+        assert_eq!(def.ubx_valset.get(&0x1031_001F), Some(&1));
+        assert_eq!(def.ubx_valset.get(&0x3005_0002), Some(&(-50i64 as u64)));
+        assert_eq!(def.ubx_init.len(), 2);
+        assert_eq!(def.ubx_init[0].frame, ubx::frame((0x06, 0x01), &[0x01, 0x22, 0x01]));
+        assert_eq!(def.ubx_init[1].frame, ubx::frame(ubx::MON_VER, &[]));
+
+        let a1 = c.gnss.board("A1");
+        assert!(!a1.ubx_valset.contains_key(&0x2091_0205));
+        assert_eq!(a1.ubx_valset.get(&0x1031_001F), Some(&1));
+        assert_eq!(a1.ubx_valset.get(&0x4005_0004), Some(&100_000));
+        assert!(a1.ubx_init.is_empty());
+
+        for bad in [
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x00910205":1}}}}"#,       // size nibble 0
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x80910205":1}}}}"#,       // bit 31 set
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x20910205":256}}}}"#,     // > u8::MAX
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x1031001F":2}}}}"#,       // 1-bit > 1
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x1031001F":-1}}}}"#,      // 1-bit negative
+            r#"{"gnss":{"defaults":{"ubx_valset":{"0x20910205":-129}}}}"#,    // < i8::MIN
+            r#"{"gnss":{"defaults":{"ubx_init":["b5 62 0a 04 00 00 00 00"]}}}"#, // bad checksum
+            r#"{"gnss":{"defaults":{"ubx_init":["00 00 0a 04 00 00 0e 34"]}}}"#, // bad sync
+            r#"{"gnss":{"defaults":{"ubx_init":["b5 62 0a 04 01 00 0e 34"]}}}"#, // wrong len
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

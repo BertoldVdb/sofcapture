@@ -36,6 +36,10 @@
       // "serial_delay_ns": 38000000,    // receivers and USB modules without pulses: rough time from their output (README)
       // "leap_seconds": 18,             // GPS minus UTC until the receiver knows it (up to 12.5 min after a cold start)
       // "constellations": ["gps", "galileo", "beidou"],   // u-blox 9 and later
+      // Extra u-blox 9/10 CFG-VALSET RAM items (key -> value; null on a board removes a default)
+      // "ubx_valset": { "0x20910205": 1 },
+      // Extra UBX frames sent on open (class/id/payload hex, or raw "b5 62 ..." hex)
+      // "ubx_init": [{ "class": "0x06", "id": "0x01", "payload": "01 22 01" }],
     },
     "boards": {
       // "003000343645501720393657": { "sof_delay_ns": 1300 },
@@ -51,6 +55,9 @@
     },
     // u-blox modules on their own USB port, no pulses: "all", "none" or a list of names (README)
     // "usb_receivers": "all",
+    // Unix stream socket for virtual TLV GNSS/SOF/PPS boards (e.g. sdrserver bridging lpc4370sdr)
+    // "socket": "/run/sofd/gnss.sock",
+    // "socket_group": "plugdev",
     // MQTT clients allowed to act as GNSS reference (see MQTT-GUIDE.md)
     "external": {
       // "myapp": { "chrony": "/run/chrony.myapp.sock", "sof_delay_ns": 0 },

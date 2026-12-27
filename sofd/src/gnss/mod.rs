@@ -12,6 +12,7 @@ pub mod nmea;
 pub mod pps;
 pub mod session;
 pub mod timing;
+pub mod tlv;
 pub mod ubx;
 
 use crate::clock::Ns;

@@ -10,6 +10,7 @@ use crate::gnss::firmware::Image;
 use crate::gnss::framer::Kind;
 use crate::gnss::external::{self, LOST_AFTER_S};
 use crate::gnss::timing::{Source, Tag};
+use crate::gnss::tlv;
 use crate::gnss::{session, Feed, HostClock, Hub};
 use crate::mqtt::{self, Mqtt};
 use crate::power;
@@ -19,6 +20,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -74,6 +76,8 @@ pub enum Msg {
     Controller { controller: String, event: Value },
     /// `id`: the sending session.
     Board { serial: String, id: u64, out: BoardOut },
+    /// Virtual GNSS/SOF/PPS board connected over `gnss.socket`.
+    SocketBoard { hello: tlv::Hello, stream: UnixStream, leftover: Vec<u8> },
     Mqtt(mqtt::In),
 }
 
@@ -185,6 +189,8 @@ struct Slot {
     update_given_up: bool,
     /// The session ended and took its feed out of the hub, before its Ended arrived.
     ended: bool,
+    /// Connected via `gnss.socket` (not a USB ttyACM board).
+    virtual_board: bool,
 }
 
 /// A receiver on a serial port or its own USB port, with its pulses, if any, on
@@ -310,6 +316,7 @@ pub struct Daemon {
     opts: Options,
     /// None: rescan every time.
     usb_watch: Option<Arc<uevent::Watch>>,
+    tlv_listener: Option<tlv::Listener>,
     discovered: Option<Discovered>,
     gnss: config::Gnss,
     tx: Sender<Msg>,
@@ -369,6 +376,18 @@ fn backoff(b: Duration) -> Duration {
 impl Daemon {
     pub fn new(opts: Options, gnss: config::Gnss, tx: Sender<Msg>, mqtt: Option<Mqtt>, stdout: bool) -> Self {
         let usb_watch = uevent::watch().map_err(|e| warn!("{e:#}; scanning USB every second")).ok();
+        let tlv_listener = gnss.socket.as_deref().and_then(|p| {
+            match tlv::Listener::start(p, gnss.socket_group.as_deref(), tx.clone()) {
+                Ok(l) => {
+                    info!("gnss socket listening on {}", p.display());
+                    Some(l)
+                }
+                Err(e) => {
+                    warn!("gnss socket {}: {e:#}", p.display());
+                    None
+                }
+            }
+        });
         let now = Instant::now();
         // Entries without a tty or I2C bus are the options of USB modules, found later.
         let receivers = gnss
@@ -380,6 +399,7 @@ impl Daemon {
         Self {
             opts,
             usb_watch,
+            tlv_listener,
             discovered: None,
             gnss,
             tx,
@@ -461,6 +481,7 @@ impl Daemon {
     }
 
     fn shutdown(&mut self) {
+        self.tlv_listener = None;
         let (b, s) = (self.slots.values().filter(|s| s.board.is_some()).count(), self.samplers.len());
         if b + s > 0 {
             info!("stopping {b} board(s), {s} sampler(s)");
@@ -555,6 +576,7 @@ impl Daemon {
                     self.on_board(&serial, out);
                 }
             }
+            Msg::SocketBoard { hello, stream, leftover } => self.on_socket_board(hello, stream, leftover),
             Msg::Mqtt(i) => self.on_mqtt(i),
         }
     }
@@ -696,14 +718,23 @@ impl Daemon {
             BoardOut::Ended(reason) => {
                 warn!("{serial}: {reason}");
                 let restarting = slot.state == "restarting";
+                let virtual_board = slot.virtual_board;
                 let slot = self.slots.get_mut(serial).unwrap();
                 slot.board = None;
+                if virtual_board {
+                    slot.present = false;
+                }
                 // Reopen once it re-enumerates, not while the old device is still leaving.
                 slot.backoff = if restarting { Duration::ZERO } else { backoff(slot.backoff) };
                 slot.retry_at = Instant::now() + if restarting { RESTART_HOLD } else { slot.backoff };
                 self.chrony.release(serial);
                 self.board_event(serial, json!({"event": "detached", "reason": reason}));
-                self.set_status(serial, json!({"state": "detached", "message": reason}));
+                let st = if virtual_board {
+                    json!({"state": "absent"})
+                } else {
+                    json!({"state": "detached", "message": reason})
+                };
+                self.set_status(serial, st);
                 self.assign_feeds();
                 self.reconcile();
             }
@@ -1095,7 +1126,12 @@ impl Daemon {
             })
             .collect();
         let now = Instant::now();
-        let gone: Vec<String> = self.slots.iter().filter(|(s, sl)| sl.present && !found.contains_key(*s)).map(|(s, _)| s.clone()).collect();
+        let gone: Vec<String> = self
+            .slots
+            .iter()
+            .filter(|(s, sl)| sl.present && !sl.virtual_board && !found.contains_key(*s))
+            .map(|(s, _)| s.clone())
+            .collect();
         for serial in gone {
             let slot = self.slots.get_mut(&serial).unwrap();
             slot.present = false;
@@ -1120,8 +1156,10 @@ impl Daemon {
                 chrony_busy: false,
                 update_given_up: false,
                 ended: false,
+                virtual_board: false,
             });
             slot.present = true;
+            slot.virtual_board = false;
             // Re-enumerated before the old session noticed.
             if slot.board.as_ref().is_some_and(|b| b.info != info) {
                 slot.board = None;
@@ -1131,6 +1169,79 @@ impl Daemon {
             }
         }
         self.assign_feeds();
+    }
+
+    fn on_socket_board(&mut self, hello: tlv::Hello, stream: UnixStream, leftover: Vec<u8>) {
+        let serial = hello.serial.clone();
+        if !self.gnss.attach.includes(&serial) {
+            info!("{serial}: virtual board ignored by gnss.attach");
+            return;
+        }
+        let controller = match hello.controller {
+            Some(c) if !c.is_empty() => c,
+            _ => {
+                let _ = self.discover();
+                let found = self
+                    .discovered
+                    .as_ref()
+                    .and_then(|d| d.devices.iter().find(|dev| dev.port == hello.port).map(|dev| dev.controller.clone()))
+                    .or_else(|| {
+                        discovery::devices(self.opts.simulate)
+                            .ok()
+                            .and_then(|devs| devs.into_iter().find(|dev| dev.port == hello.port).map(|dev| dev.controller))
+                    });
+                match found {
+                    Some(c) => c,
+                    None => {
+                        warn!("{serial}: virtual board on USB port {} has no known controller", hello.port);
+                        return;
+                    }
+                }
+            }
+        };
+        let b = self.gnss.board(&serial);
+        let cfg = session_config(&b);
+        let info = BoardInfo {
+            serial: serial.clone(),
+            tty: format!("unix:{}", hello.port),
+            controller: controller.clone(),
+            port: hello.port.clone(),
+        };
+        let now = Instant::now();
+        let slot = self.slots.entry(serial.clone()).or_insert_with(|| Slot {
+            board: None,
+            present: true,
+            retry_at: now,
+            backoff: Duration::ZERO,
+            cfg: b.clone(),
+            state: String::new(),
+            running_elf: None,
+            status: Value::Null,
+            chrony_busy: false,
+            update_given_up: false,
+            ended: false,
+            virtual_board: true,
+        });
+        // Replace any previous session for the same serial before spawning the new one.
+        slot.board = None;
+        slot.present = true;
+        slot.virtual_board = true;
+        slot.cfg = b;
+        slot.ended = false;
+        match device::spawn_tlv(info.clone(), stream, leftover, hello.tick_hz, hello.platform, cfg, &self.hub, &self.tx) {
+            Ok(board) => {
+                slot.board = Some(board);
+                let st = json!({"state": "opening", "controller": info.controller, "tty": info.tty, "port": info.port});
+                self.set_status(&serial, st);
+                self.assign_feeds();
+                self.reconcile();
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                warn!("{serial}: virtual board failed to start: {msg}");
+                self.set_status(&serial, json!({"state": "error", "message": msg, "tty": info.tty, "port": info.port}));
+            }
+        }
     }
 
     fn open_board(&mut self, info: BoardInfo) {
@@ -1580,8 +1691,13 @@ fn session_config(b: &config::Board) -> session::Config {
         pps: true,
         usb: false,
         i2c: false,
+        tlv: false,
+        initial_tick_hz: 0,
+        platform: None,
         serial_delay_ns: None,
         constellations: b.constellations.clone(),
+        ubx_valset: b.ubx_valset.clone(),
+        ubx_init: b.ubx_init.clone(),
         frames: b.frames,
         fix: b.fix,
         div: b.div,

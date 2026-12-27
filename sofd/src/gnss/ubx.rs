@@ -292,18 +292,41 @@ impl Constellation {
     }
 }
 
-/// CFG-VALSET to the RAM layer.
+/// A user-configured UBX message sent while configuring the receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitMessage {
+    pub frame: Vec<u8>,
+    /// Wait `POLL_WAIT` after sending / ACK (e.g. if the message restarts GNSS).
+    pub pause: bool,
+}
+
+/// Byte width encoded in bits 28..30 of a u-blox CFG-VALSET key (bit 31 must be 0).
+pub fn valset_key_size(key: u32) -> Option<usize> {
+    if key & 0x8000_0000 != 0 {
+        return None;
+    }
+    match (key >> 28) & 7 {
+        1 | 2 => Some(1),
+        3 => Some(2),
+        4 => Some(4),
+        5 => Some(8),
+        _ => None,
+    }
+}
+
+/// CFG-VALSET to the RAM layer (u32 values).
 pub fn valset_ram(items: &[(u32, u32)]) -> Vec<u8> {
+    let wide: Vec<(u32, u64)> = items.iter().map(|&(k, v)| (k, u64::from(v))).collect();
+    valset_ram_u64(&wide)
+}
+
+/// CFG-VALSET to the RAM layer (1/2/4/8-byte values; width comes from the key id).
+pub fn valset_ram_u64(items: &[(u32, u64)]) -> Vec<u8> {
     let mut p = vec![0u8, 0x01, 0, 0];
     for &(k, v) in items {
         p.extend(k.to_le_bytes());
-        let size = match (k >> 28) & 7 {
-            1 | 2 => 1,
-            3 => 2,
-            4 => 4,
-            _ => 8,
-        };
-        p.extend(&(v as u64).to_le_bytes()[..size]);
+        let size = valset_key_size(k).expect("invalid CFG-VALSET key size");
+        p.extend(&v.to_le_bytes()[..size]);
     }
     frame(CFG_VALSET, &p)
 }

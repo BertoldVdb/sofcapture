@@ -9,6 +9,7 @@ use super::timing::{Labeler, PpsDecision, Source, Tag};
 use super::ubx::{self, Version};
 use crate::clock::Ns;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const MS: Ns = 1_000_000;
@@ -87,11 +88,21 @@ pub struct Config {
     pub usb: bool,
     /// Plain mode: the receiver is on an I2C bus. No baud there.
     pub i2c: bool,
+    /// Virtual board over the TLV Unix socket: no $PVDB handshake, pulses/SOFs come via TLV.
+    pub tlv: bool,
+    /// Initial tick rate for `tlv` mode (from the client's HELLO).
+    pub initial_tick_hz: u32,
+    /// Platform name for `tlv` mode (from the client's HELLO).
+    pub platform: Option<String>,
     /// Plain mode without pulses: date each epoch by the start of its output, this much
     /// after the epoch.
     pub serial_delay_ns: Option<Ns>,
     /// The GNSS to track, all others off. u-blox 9 and later only.
     pub constellations: Option<Vec<ubx::Constellation>>,
+    /// Extra u-blox 9/10 CFG-VALSET RAM items applied during configuration.
+    pub ubx_valset: BTreeMap<u32, u64>,
+    /// Extra UBX frames sent during configuration (gen 5–10).
+    pub ubx_init: Vec<ubx::InitMessage>,
     /// Emit every GPS frame.
     pub frames: bool,
     /// Emit a fix per navigation epoch.
@@ -116,8 +127,13 @@ impl Default for Config {
             pps: true,
             usb: false,
             i2c: false,
+            tlv: false,
+            initial_tick_hz: 0,
+            platform: None,
             serial_delay_ns: None,
             constellations: None,
+            ubx_valset: BTreeMap::new(),
+            ubx_init: Vec::new(),
             frames: true,
             fix: true,
             div: None,
@@ -130,6 +146,7 @@ impl Default for Config {
 pub trait Port {
     fn write(&mut self, data: &[u8]);
     fn set_baud(&mut self, baud: u32);
+    fn set_div(&mut self, _div: u32) {}
 }
 
 #[derive(Default)]
@@ -138,6 +155,8 @@ pub struct Output {
     pub tags: Vec<Tag>,
     /// Only with `frames`.
     pub frames: Vec<(Kind, Vec<u8>)>,
+    /// Accepted `(tick, utc_ns, user_data)` pulses to echo back to TLV clients.
+    pub pps_times: Vec<(u64, Ns, Vec<u8>)>,
 }
 
 /// From the device's VER reply.
@@ -252,23 +271,44 @@ impl Session {
     pub fn new(cfg: Config, nonce: String, now: Ns) -> Self {
         let baud = cfg.baud;
         let plain = cfg.plain;
+        let tlv = cfg.tlv;
+        let ready = plain || tlv;
+        let tick_hz = if tlv { cfg.initial_tick_hz } else { 0 };
+        let labeler = if plain {
+            Some(Labeler::new(PLAIN_TICK_HZ, Source::TimTp))
+        } else if tlv {
+            Some(Labeler::new(cfg.initial_tick_hz, Source::TimTp))
+        } else {
+            None
+        };
+        let firmware = if tlv {
+            Some(DeviceFirmware {
+                version: "tlv".into(),
+                platform: cfg.platform.clone().unwrap_or_default(),
+                partition: String::new(),
+                elf_sha256: String::new(),
+                reset_reason: String::new(),
+            })
+        } else {
+            None
+        };
         Self {
             cfg,
             nonce,
-            ready: plain,
+            ready,
             started: now,
             last_handshake: None,
             warned: false,
             last_ping: None,
             framer: Framer::new(),
-            labeler: plain.then(|| Labeler::new(PLAIN_TICK_HZ, Source::TimTp)),
-            tick_hz: 0,
+            labeler,
+            tick_hz,
             rx: Rx::Idle,
             baud,
             failures: 0,
             receiver: None,
             polled_port: None,
-            firmware: None,
+            firmware,
             state: "handshake",
             message: None,
             last_nav_status: None,
@@ -364,7 +404,7 @@ impl Session {
         let mut frames = vec![];
         self.framer.feed(data, |k, f| frames.push((k, f.to_vec())));
         for (kind, f) in frames {
-            if kind == Kind::Nmea && f.starts_with(nmea::PVDB_PREFIX) && !self.cfg.plain {
+            if kind == Kind::Nmea && f.starts_with(nmea::PVDB_PREFIX) && !self.cfg.plain && !self.cfg.tlv {
                 self.on_pvdb(&f, now, port, out);
             } else if self.ready {
                 self.on_gps(kind, &f, now, port, out);
@@ -385,8 +425,13 @@ impl Session {
     pub fn on_tick(&mut self, now: Ns, port: &mut dyn Port, out: &mut Output) {
         let f = self.fixes.on_tick(now);
         self.on_fix(f, out);
-        if self.cfg.plain {
+        if self.cfg.plain || self.cfg.tlv {
             if let Rx::Idle = self.rx {
+                if self.cfg.tlv {
+                    if let Some(d) = self.cfg.div {
+                        port.set_div(d);
+                    }
+                }
                 self.after_version(now, port, out);
             }
             self.rx_tick(now, port, out);
@@ -469,20 +514,46 @@ impl Session {
         }
     }
 
+    /// A SOF capture at `tick` for USB bus frame `frame` (TLV mode).
+    pub fn on_sof(&mut self, tick: u64, frame: u64, now: Ns) {
+        if let Some(l) = &mut self.labeler {
+            l.on_sof(tick, frame, now);
+        }
+    }
+
+    /// Tick counter restarted or changed frequency (e.g. SDR sample-rate switch).
+    /// Resets the pulse/SOF labeler while keeping receiver setup, fix, and leap seconds.
+    pub fn on_tick_rate(&mut self, tick_hz: u32) {
+        self.tick_hz = tick_hz;
+        if let Some(l) = &mut self.labeler {
+            l.set_tick_hz(tick_hz);
+            l.reset();
+        }
+    }
+
     /// A PPS edge at `tick`, after the GPS line was quiet for `rx_idle_ms`.
     /// In plain mode ticks are ns of CLOCK_MONOTONIC_RAW.
     pub fn on_pulse(&mut self, tick: u64, rx_idle_ms: u32, now: Ns, out: &mut Output) {
+        self.on_pulse_with_data(tick, rx_idle_ms, Vec::new(), now, out);
+    }
+
+    pub fn on_pulse_with_data(&mut self, tick: u64, rx_idle_ms: u32, user_data: Vec<u8>, now: Ns, out: &mut Output) {
         if let Some(l) = &mut self.labeler {
             let mut decisions: Vec<PpsDecision> = vec![];
             let mut tags = vec![];
-            l.on_pps(tick, rx_idle_ms, &mut decisions, &mut tags);
+            l.on_pps_with_data(tick, rx_idle_ms, user_data, &mut decisions, &mut tags);
             for d in decisions {
-                if d.accepted {
-                    self.last_accepted = Some(now);
-                }
                 let mut ev = serde_json::to_value(&d).expect("decision serializes");
                 ev["event"] = json!("gnss_pps");
                 out.events.push(ev);
+                if d.accepted {
+                    self.last_accepted = Some(now);
+                    if self.cfg.tlv {
+                        if let Some(utc) = d.utc_ns {
+                            out.pps_times.push((d.tick, utc, d.user_data));
+                        }
+                    }
+                }
             }
             for mut t in tags {
                 t.utc_ns -= self.sof_delay();
@@ -766,6 +837,21 @@ impl Session {
         };
         let target = self.cfg.baud;
         let diag = ubx::diagnostics(ver.generation());
+        let extra_init = |msgs: &[ubx::InitMessage]| -> Vec<Step> {
+            msgs.iter()
+                .map(|m| {
+                    let id = (m.frame[2], m.frame[3]);
+                    if id.0 == 0x06 {
+                        Step {
+                            pause: m.pause,
+                            ..Step::optional(m.frame.clone(), id, format!("UBX {:02x}/{:02x}", id.0, id.1))
+                        }
+                    } else {
+                        Step { frame: m.frame.clone(), ack: None, optional: None, pause: m.pause }
+                    }
+                })
+                .collect()
+        };
         let steps = if ver.uses_valset() {
             let p = self.polled_port.as_ref().map_or(ubx::PORT_UART1, |p| p[0]);
             let p = match p {
@@ -784,6 +870,13 @@ impl Session {
                 let items: Vec<(u32, u32)> = ubx::Constellation::ALL.iter().map(|g| (g.signal_key(), c.contains(g) as u32)).collect();
                 Step { pause: true, ..Step::optional(ubx::valset_ram(&items), ubx::CFG_VALSET, "constellations".into()) }
             });
+            // One optional step per user key so one unsupported key does not NAK the rest.
+            let valset: Vec<Step> = self
+                .cfg
+                .ubx_valset
+                .iter()
+                .map(|(&k, &v)| Step::optional(ubx::valset_ram_u64(&[(k, v)]), ubx::CFG_VALSET, format!("valset 0x{k:08x}")))
+                .collect();
             // USB and I2C have no baud, and the UART's is not ours to change.
             let baud = (p != ubx::PORT_USB && p != ubx::PORT_I2C).then(|| Step::required(ubx::valset_ram(&[(ubx::key::uart_baud(p), target)]), None));
             gnss.into_iter()
@@ -791,11 +884,14 @@ impl Session {
                     Step::required(ubx::valset_ram(&items), Some(ubx::CFG_VALSET)),
                     Step::optional(ubx::valset_ram(&diag_items), ubx::CFG_VALSET, names.join(", ")),
                 ])
+                .chain(valset)
+                .chain(extra_init(&self.cfg.ubx_init))
                 .chain(baud)
                 .collect()
         } else {
             let mut s: Vec<Step> = ubx::ENABLED.iter().map(|&id| Step::required(ubx::cfg_msg(id, 1), Some(ubx::CFG_MSG))).collect();
             s.extend(diag.iter().map(|&(id, r)| Step::optional(ubx::cfg_msg(id, r), ubx::CFG_MSG, ubx_name(id))));
+            s.extend(extra_init(&self.cfg.ubx_init));
             // On I2C only with the polled settings: they hold the receiver's address.
             let polled = self.polled_port.as_deref();
             if !self.cfg.i2c || polled.is_some_and(|p| p[0] == ubx::PORT_I2C) {
@@ -803,8 +899,14 @@ impl Session {
             }
             s
         };
-        let ignored = (self.cfg.constellations.is_some() && !ver.uses_valset())
-            .then(|| "constellations need u-blox 9 or later; left as they are".to_string());
+        let mut notes = Vec::new();
+        if self.cfg.constellations.is_some() && !ver.uses_valset() {
+            notes.push("constellations need u-blox 9 or later; left as they are");
+        }
+        if !self.cfg.ubx_valset.is_empty() && !ver.uses_valset() {
+            notes.push("ubx_valset needs u-blox 9 or later; ignored");
+        }
+        let ignored = (!notes.is_empty()).then(|| notes.join("; "));
         self.rx = Rx::Configure { steps, since: now, tries: 0, sends: 0 };
         self.status("configuring", ignored, out);
         self.send_step(now, port);
@@ -832,15 +934,28 @@ impl Session {
         }
     }
 
-    /// The baud change step has no ACK; go straight to Switch.
+    /// Steps without an ACK either advance immediately (fire-and-forget init) or,
+    /// when last (e.g. the baud change), go straight to Switch.
     fn send_step(&mut self, now: Ns, port: &mut dyn Port) {
-        if let Rx::Configure { steps, since, sends, .. } = &mut self.rx {
+        let advance = if let Rx::Configure { steps, since, sends, .. } = &mut self.rx {
             port.write(&steps[0].frame);
             *since = now;
             *sends += 1;
             if steps[0].ack.is_none() {
-                self.rx = Rx::Switch { since: now };
+                if steps.len() == 1 {
+                    self.rx = Rx::Switch { since: now };
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if advance {
+            self.next_step(now, port);
         }
     }
 
@@ -2021,5 +2136,155 @@ mod tests {
         r.for_secs(15);
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
         assert!(r.fake.ota_image.is_empty());
+    }
+
+    #[test]
+    fn tlv_virtual_board_configures_tags_and_handles_tick_rate_change() {
+        struct TlvFake {
+            inner: Fake,
+            divs: Vec<u32>,
+        }
+        impl Port for TlvFake {
+            fn write(&mut self, data: &[u8]) {
+                self.inner.write(data);
+            }
+            fn set_baud(&mut self, baud: u32) {
+                self.inner.set_baud(baud);
+            }
+            fn set_div(&mut self, div: u32) {
+                self.divs.push(div);
+            }
+        }
+        let mut f = Fake::new(9600, true, true);
+        f.plain = true;
+        let mut port = TlvFake { inner: f, divs: vec![] };
+        let cfg = Config {
+            tlv: true,
+            initial_tick_hz: 1_280_000_000,
+            platform: Some("lpc4370sdr".into()),
+            div: Some(50),
+            ..Config::default()
+        };
+        let mut session = Session::new(cfg, String::new(), 0);
+        let mut out = Output::default();
+        // Drive 10 s of simulated time so u-blox probe + configure finishes.
+        let mut t = 0i64;
+        for _ in 0..100 {
+            t += 100 * MS;
+            port.inner.emit(t / MS);
+            let rx = std::mem::take(&mut port.inner.to_host);
+            if !rx.is_empty() {
+                session.on_bytes(&rx, t, &mut port, &mut out);
+            }
+            session.on_tick(t, &mut port, &mut out);
+        }
+        assert_eq!(port.divs, [50]);
+        assert_eq!(session.state(), "ubx");
+
+        // Feed 3 PPS edges with a SOF between pulses 2 and 3 at 1.28 GHz ticks (pulse 1
+        // seeds prev, pulse 2 verifies 1 s interval & sets last_ok, pulse 3 interpolates SOFs).
+        let hz = 1_280_000_000u64;
+        session.on_tick_rate(hz as u32);
+        let send_ubx = |s: &mut Session, p: &mut TlvFake, o: &mut Output, now: Ns, sec: u32| {
+            let mut st = [0u8; 16];
+            st[4] = 3; // 3D fix
+            st[5] = 1; // gpsFixOk
+            s.on_bytes(&ubx::frame(ubx::NAV_STATUS, &st), now, p, o);
+            let mut tg = [0u8; 16];
+            tg[10] = 18;
+            tg[11] = 0x07;
+            s.on_bytes(&ubx::frame(ubx::NAV_TIMEGPS, &tg), now, p, o);
+            let mut tp = [0u8; 16];
+            tp[0..4].copy_from_slice(&(sec * 1000).to_le_bytes());
+            tp[12..14].copy_from_slice(&2400u16.to_le_bytes());
+            tp[14] = 0x03; // UTC timebase + UTC available
+            s.on_bytes(&ubx::frame(ubx::TIM_TP, &tp), now, p, o);
+        };
+        send_ubx(&mut session, &mut port, &mut out, t, 100);
+        session.on_pulse(hz, 400, t, &mut out);
+        send_ubx(&mut session, &mut port, &mut out, t + 600 * MS, 101);
+        session.on_pulse(2 * hz, 400, t + 1000 * MS, &mut out);
+        session.on_sof(2 * hz + hz / 2, 42, t + 1500 * MS);
+        send_ubx(&mut session, &mut port, &mut out, t + 1600 * MS, 102);
+        session.on_pulse(3 * hz, 400, t + 2000 * MS, &mut out);
+        assert_eq!(out.tags.len(), 1);
+        assert_eq!(out.tags[0].at, super::super::timing::At::Frame { frame: 42, microframe: 0 });
+
+        // Mid-stream sample rate switch: TICK_RATE resets labeler without dropping u-blox state.
+        out.tags.clear();
+        let hz2 = 640_000_000u64;
+        session.on_tick_rate(hz2 as u32);
+        assert_eq!(session.state(), "ubx");
+        send_ubx(&mut session, &mut port, &mut out, t + 2600 * MS, 103);
+        session.on_pulse(hz2, 400, t + 3000 * MS, &mut out);
+        send_ubx(&mut session, &mut port, &mut out, t + 3600 * MS, 104);
+        session.on_pulse(2 * hz2, 400, t + 4000 * MS, &mut out);
+        session.on_sof(2 * hz2 + hz2 / 2, 43, t + 4500 * MS);
+        send_ubx(&mut session, &mut port, &mut out, t + 4600 * MS, 105);
+        session.on_pulse(3 * hz2, 400, t + 5000 * MS, &mut out);
+        assert_eq!(out.tags.len(), 1);
+        assert_eq!(out.tags[0].at, super::super::timing::At::Frame { frame: 43, microframe: 0 });
+    }
+
+    #[test]
+    fn extra_ubx_valset_and_init_run_before_baud_switch() {
+        struct CapturePort {
+            inner: Fake,
+            sent: Vec<Vec<u8>>,
+            nak_key: Option<u32>,
+        }
+        impl Port for CapturePort {
+            fn write(&mut self, data: &[u8]) {
+                self.sent.push(data.to_vec());
+                if let Some(bad) = self.nak_key {
+                    if data.len() >= 14 && data[2..4] == [0x06, 0x8A] && data[10..14] == bad.to_le_bytes() {
+                        self.inner.to_host.extend(ubx::frame(ubx::ACK_NAK, &[0x06, 0x8A]));
+                        return;
+                    }
+                }
+                self.inner.write(data);
+            }
+            fn set_baud(&mut self, baud: u32) {
+                self.inner.set_baud(baud);
+            }
+        }
+
+        let mut f = Fake::new(9600, true, true);
+        f.plain = true;
+        let mut port = CapturePort { inner: f, sent: vec![], nak_key: Some(0x2091_0644) };
+        let mut ubx_valset = BTreeMap::new();
+        ubx_valset.insert(0x2091_0205, 1); // MEASX (acked)
+        ubx_valset.insert(0x2091_0644, 1); // MEAS20 (NAKed by test harness, must be skipped)
+        let poll_uniqid = ubx::frame((0x27, 0x03), &[]); // non-CFG fire-and-forget
+        let cfg = Config {
+            tlv: true,
+            initial_tick_hz: 1_280_000_000,
+            ubx_valset,
+            ubx_init: vec![ubx::InitMessage { frame: poll_uniqid.clone(), pause: false }],
+            ..Config::default()
+        };
+        let mut session = Session::new(cfg, String::new(), 0);
+        let mut out = Output::default();
+        let mut t = 0i64;
+        for _ in 0..120 {
+            t += 100 * MS;
+            port.inner.emit(t / MS);
+            let rx = std::mem::take(&mut port.inner.to_host);
+            if !rx.is_empty() {
+                session.on_bytes(&rx, t, &mut port, &mut out);
+            }
+            session.on_tick(t, &mut port, &mut out);
+        }
+        assert_eq!(session.state(), "ubx");
+        assert!(port.sent.contains(&ubx::valset_ram_u64(&[(0x2091_0205, 1)])));
+        assert!(port.sent.contains(&ubx::valset_ram_u64(&[(0x2091_0644, 1)])));
+        assert!(port.sent.contains(&poll_uniqid));
+        // Baud change must still have run AFTER poll_uniqid.
+        let poll_pos = port.sent.iter().position(|m| m == &poll_uniqid).unwrap();
+        let baud_frame = ubx::valset_ram(&[(ubx::key::uart_baud(ubx::PORT_UART1), 38_400)]);
+        let baud_pos = port.sent.iter().position(|m| m == &baud_frame).unwrap();
+        assert!(baud_pos > poll_pos, "baud switch must follow ubx_init");
+        // Warning event emitted for the NAKed valset key.
+        assert!(out.events.iter().any(|e| e["message"].as_str().is_some_and(|m| m.contains("0x20910644"))));
     }
 }
