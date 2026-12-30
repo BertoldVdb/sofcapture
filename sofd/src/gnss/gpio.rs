@@ -1,18 +1,24 @@
-//! A PPS on a Raspberry Pi GPIO (BCM283x/BCM2711), timed by polling the level
-//! register around each expected edge, as the sampler times the frame counter.
-//! The kernel's PPS timestamp comes from its interrupt, 4 to 8.5 us late on a
-//! Pi 4. Polling brackets the edge to about +-0.2 us at 0.05 % of a core.
+//! A PPS on a GPIO (Raspberry Pi BCM283x/BCM2711 or Xilinx Zynq-7000 PS7),
+//! timed by polling the level register around each expected edge, as the
+//! sampler times the frame counter. The kernel's PPS timestamp comes from its
+//! interrupt, 4 to 20 us late. Polling brackets the edge to ~0.2 us on Pi 4
+//! (~2 us on Zynq-7000) at <0.05 % of a core.
 
 use crate::clock::{self, Ns};
+use crate::mmio::Mmio;
 use log::{debug, warn};
 use std::ffi::CString;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 const GPLEV0: usize = 0x34 / 4;
+const ZYNQ_GPIO_BASE: u64 = 0xE000_A000;
+const ZYNQ_GPIO_LEN: usize = 0x1000;
+const ZYNQ_DATA_RO: [usize; 4] = [0x60, 0x64, 0x68, 0x6C];
 /// The edge is looked for this far either side of its prediction.
 const WINDOW_NS: Ns = 300_000;
 /// Misses in a row before searching the whole second again.
@@ -29,42 +35,89 @@ pub struct Edge {
     pub realtime_ns: Ns,
 }
 
-struct Regs {
-    base: *mut u32,
+enum Regs {
+    /// Raspberry Pi BCM283x/BCM2711 via `/dev/gpiomem` (pins 0..=53).
+    Bcm(*mut u32),
+    /// Xilinx Zynq-7000 PS7 GPIO via `/dev/mem` at 0xE000A000 (MIO 0..=53, EMIO 54..=117).
+    Zynq(Mmio),
 }
 
-// SAFETY: the mapping is read only and lives as long as the struct.
+// SAFETY: both variants hold read-only mappings that live as long as the enum.
 unsafe impl Send for Regs {}
 
+fn is_zynq7000() -> bool {
+    std::fs::read("/sys/firmware/devicetree/base/compatible")
+        .map(|b| b.split(|&c| c == 0).any(|s| s == b"xlnx,zynq-7000"))
+        .unwrap_or(false)
+}
+
 impl Regs {
-    fn open() -> io::Result<Self> {
+    fn open(pin: u8) -> io::Result<Self> {
         let path = CString::new("/dev/gpiomem").unwrap();
         // SAFETY: valid C string; the fd is closed after mapping.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_SYNC | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        if fd >= 0 {
+            if pin > 53 {
+                // SAFETY: fd is ours.
+                unsafe { libc::close(fd) };
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("BCM GPIO {pin} does not exist (0..=53)")));
+            }
+            // SAFETY: maps the 4 KB GPIO block read only; checked below.
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+            // SAFETY: fd is ours.
+            unsafe { libc::close(fd) };
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(Self::Bcm(p.cast()));
         }
-        // SAFETY: maps the 4 KB GPIO block read only; checked below.
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
-        // SAFETY: fd is ours.
-        unsafe { libc::close(fd) };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        let gpiomem_err = io::Error::last_os_error();
+        if is_zynq7000() {
+            if pin > 117 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Zynq GPIO {pin} does not exist (0..=117)")));
+            }
+            let mmio = Mmio::map(Path::new("/dev/mem"), ZYNQ_GPIO_BASE, ZYNQ_GPIO_LEN)
+                .map_err(|e| io::Error::other(format!("{e:#}")))?;
+            return Ok(Self::Zynq(mmio));
         }
-        Ok(Self { base: p.cast() })
+        Err(gpiomem_err)
     }
 
     fn level(&self, pin: u8) -> bool {
-        // SAFETY: GPLEV0/1 lie inside the mapped block.
-        let v = unsafe { std::ptr::read_volatile(self.base.add(GPLEV0 + pin as usize / 32)) };
-        v & (1 << (pin % 32)) != 0
+        match self {
+            Self::Bcm(base) => {
+                // SAFETY: GPLEV0/1 lie inside the mapped block.
+                let v = unsafe { std::ptr::read_volatile(base.add(GPLEV0 + pin as usize / 32)) };
+                v & (1 << (pin % 32)) != 0
+            }
+            Self::Zynq(mmio) => {
+                let (bank, bit) = zynq_bank_bit(pin);
+                (mmio.read32(ZYNQ_DATA_RO[bank]) >> bit) & 1 != 0
+            }
+        }
+    }
+}
+
+/// Maps Linux gpio0 pin number on Zynq-7000 to (DATA_x_RO bank, bit):
+/// Bank 0: MIO 0..=31, Bank 1: MIO 32..=53, Bank 2: EMIO 54..=85, Bank 3: EMIO 86..=117.
+fn zynq_bank_bit(pin: u8) -> (usize, u8) {
+    if pin < 32 {
+        (0, pin)
+    } else if pin < 54 {
+        (1, pin - 32)
+    } else if pin < 86 {
+        (2, pin - 54)
+    } else {
+        (3, pin - 86)
     }
 }
 
 impl Drop for Regs {
     fn drop(&mut self) {
-        // SAFETY: unmaps what open() mapped.
-        unsafe { libc::munmap(self.base.cast(), 4096) };
+        if let Self::Bcm(base) = self {
+            // SAFETY: unmaps what open() mapped.
+            unsafe { libc::munmap((*base).cast(), 4096) };
+        }
     }
 }
 
@@ -76,10 +129,10 @@ pub struct Poller {
 
 impl Poller {
     pub fn start(pin: u8, rt_prio: Option<i32>) -> io::Result<Self> {
-        if pin > 53 {
+        if pin > 117 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("GPIO {pin} does not exist")));
         }
-        let regs = Regs::open()?;
+        let regs = Regs::open(pin)?;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
@@ -94,6 +147,15 @@ impl Poller {
             Ok(e) => Ok(Some(e)),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("GPIO poller ended")),
+        }
+    }
+
+    /// Waits up to `timeout` for the next edge.
+    pub fn recv_timeout(&mut self, timeout: std::time::Duration) -> io::Result<Option<Edge>> {
+        match self.edges.recv_timeout(timeout) {
+            Ok(e) => Ok(Some(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("GPIO poller ended")),
         }
     }
 }
@@ -214,5 +276,23 @@ fn spin(regs: &Regs, pin: u8, end: Ns, ticks: &clock::Ticks, min_read: &mut u64)
             debug!("pps gpio{pin}: no edge in the window");
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zynq_pin_mapping() {
+        assert_eq!(zynq_bank_bit(0), (0, 0));
+        assert_eq!(zynq_bank_bit(31), (0, 31));
+        assert_eq!(zynq_bank_bit(32), (1, 0));
+        assert_eq!(zynq_bank_bit(53), (1, 21));
+        assert_eq!(zynq_bank_bit(54), (2, 0));
+        assert_eq!(zynq_bank_bit(84), (2, 30)); // EMIO 30 (LibreSDR / Fishball7020 1PPS)
+        assert_eq!(zynq_bank_bit(85), (2, 31));
+        assert_eq!(zynq_bank_bit(86), (3, 0));
+        assert_eq!(zynq_bank_bit(117), (3, 31));
     }
 }

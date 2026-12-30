@@ -29,13 +29,13 @@ pub struct Point {
     pub t_gnss_ns: Ns,
 }
 
-fn encode(p: Point) -> Vec<u8> {
+fn encode_sample(t_realtime_ns: Ns, offset_ns: Ns, pulse: i32) -> Vec<u8> {
     // timeval truncates to µs; the offset still uses the exact time (error is negligible).
-    let us = p.t_realtime_ns.div_euclid(1000);
+    let us = t_realtime_ns.div_euclid(1000);
     let s = SockSample {
         tv: libc::timeval { tv_sec: us.div_euclid(1_000_000) as _, tv_usec: us.rem_euclid(1_000_000) as _ },
-        offset: (p.t_gnss_ns - p.t_realtime_ns) as f64 * 1e-9,
-        pulse: 0,
+        offset: offset_ns as f64 * 1e-9,
+        pulse,
         leap: 0,
         _pad: 0,
         magic: SOCK_MAGIC,
@@ -45,12 +45,26 @@ fn encode(p: Point) -> Vec<u8> {
         .to_vec()
 }
 
+fn encode(p: Point) -> Vec<u8> {
+    encode_sample(p.t_realtime_ns, p.t_gnss_ns - p.t_realtime_ns, 0)
+}
+
+/// Bare 1PPS sample (`pulse = 1`): chrony's refclock_sock calls RCL_AddPulse,
+/// resolving the integer second from NTP or another synced reference.
+fn encode_pulse(t_realtime_ns: Ns) -> Vec<u8> {
+    let rem = t_realtime_ns.rem_euclid(1_000_000_000);
+    let offset_ns = if rem >= 500_000_000 { 1_000_000_000 - rem } else { -rem };
+    encode_sample(t_realtime_ns, offset_ns, 1)
+}
+
 /// A source takes a socket from a lower one at once, from an equal one only after OWNER_TIMEOUT_NS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     /// A receiver without pulses, dated by when its output arrived.
     Serial,
-    /// A receiver's kernel PPS timestamps.
+    /// A bare 1PPS signal with no GNSS receiver (`pulse = 1`).
+    RawPps,
+    /// A receiver's PPS timestamps, labelled with UTC by GNSS.
     Pps,
     /// A controller's GNSS reference (board or MQTT client): SOF timing, no interrupt latency.
     Reference,
@@ -86,6 +100,14 @@ impl Chrony {
     }
 
     pub fn send(&mut self, path: &Path, serial: &str, prio: Priority, p: Point, now: Ns) -> Sent {
+        self.send_encoded(path, serial, prio, &encode(p), now)
+    }
+
+    pub fn send_pulse(&mut self, path: &Path, serial: &str, prio: Priority, t_realtime_ns: Ns, now: Ns) -> Sent {
+        self.send_encoded(path, serial, prio, &encode_pulse(t_realtime_ns), now)
+    }
+
+    fn send_encoded(&mut self, path: &Path, serial: &str, prio: Priority, pkt: &[u8], now: Ns) -> Sent {
         let new = || Owner { serial: serial.into(), prio, last_ns: now, error: None };
         let o = self.owners.entry(path.to_path_buf()).or_insert_with(new);
         if o.serial != serial {
@@ -97,7 +119,7 @@ impl Chrony {
         }
         o.last_ns = now;
         let Some(sock) = &self.sock else { return Sent::Ok };
-        match sock.send_to(&encode(p), path) {
+        match sock.send_to(pkt, path) {
             Ok(_) => {
                 if o.error.take().is_some() {
                     info!("chrony {}: sending again", path.display());
@@ -134,8 +156,23 @@ mod tests {
             assert_eq!(i64::from_ne_bytes(b[8..16].try_into().unwrap()), 123_456);
             let off = f64::from_ne_bytes(b[16..24].try_into().unwrap());
             assert!((off - 500e-9).abs() < 1e-15, "{off}");
+            assert_eq!(i32::from_ne_bytes(b[24..28].try_into().unwrap()), 0);
             assert_eq!(i32::from_ne_bytes(b[36..40].try_into().unwrap()), SOCK_MAGIC);
+
+            // Bare PPS (pulse = 1): fast clock (+2.345 us) -> negative offset; slow clock (-2.345 us) -> positive.
+            let p_fast = encode_pulse(1_790_000_000_000_002_345);
+            assert_eq!(i32::from_ne_bytes(p_fast[24..28].try_into().unwrap()), 1);
+            let off_fast = f64::from_ne_bytes(p_fast[16..24].try_into().unwrap());
+            assert!((off_fast - (-2.345e-6)).abs() < 1e-15, "{off_fast}");
+
+            let p_slow = encode_pulse(1_789_999_999_999_997_655);
+            assert_eq!(i32::from_ne_bytes(p_slow[24..28].try_into().unwrap()), 1);
+            let off_slow = f64::from_ne_bytes(p_slow[16..24].try_into().unwrap());
+            assert!((off_slow - 2.345e-6).abs() < 1e-15, "{off_slow}");
         }
+        assert!(Priority::Reference > Priority::Pps);
+        assert!(Priority::Pps > Priority::RawPps);
+        assert!(Priority::RawPps > Priority::Serial);
     }
 
     #[test]

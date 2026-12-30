@@ -434,6 +434,66 @@ impl PulseSource {
     }
 }
 
+/// A standalone PPS poller (`gnss.defaults.pps` / `pps_gpio`), feeding chrony
+/// with `pulse = 1` when no GNSS receiver or sofgnss board owns the socket.
+pub struct RawPps {
+    pub id: u64,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for RawPps {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn spawn_raw_pps(spec: &PpsSpec, rt_prio: Option<i32>, out: &Sender<Msg>) -> Result<RawPps> {
+    let mut src = match spec {
+        PpsSpec::Device(path) => PulseSource::Device(Pps::open(path).with_context(|| format!("opening {path}"))?),
+        PpsSpec::Gpio(n) => PulseSource::Gpio(Poller::start(*n, rt_prio).with_context(|| format!("polling GPIO {n}"))?),
+    };
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let tx = out.clone();
+    let label = spec.to_string();
+    let thread = std::thread::Builder::new().name("raw-pps".into()).spawn(move || {
+        while !s.load(Ordering::Relaxed) {
+            let res = match &mut src {
+                PulseSource::Device(p) => match p.fetch() {
+                    Ok(Some(t)) => Ok(Some((t, t - clock::offset_from_raw(clock::realtime)))),
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                PulseSource::Gpio(g) => g
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .map(|opt| opt.map(|e| (e.realtime_ns, e.raw_ns))),
+            };
+            match res {
+                Ok(Some((t_realtime_ns, raw_ns))) => {
+                    if tx.send(Msg::RawPps { id, t_realtime_ns, raw_ns }).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = tx.send(Msg::RawPpsEnded { id, reason: format!("PPS ({label}): {e}") });
+                    break;
+                }
+            }
+        }
+    })?;
+    info!("raw PPS fallback on {spec}");
+    Ok(RawPps { id, stop, thread: Some(thread) })
+}
+
 /// A receiver on a serial port, an I2C bus or its own USB port. Its pulses, if any,
 /// come from a /dev/pps device or a polled GPIO.
 pub struct Receiver {

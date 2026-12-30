@@ -159,14 +159,14 @@ impl Labeler {
     }
 
     pub fn on_tim_tp(&mut self, tp: &super::ubx::TimTp) {
-        if self.source == Source::TimTp {
+        if self.source == Source::TimTp && self.between.len() < 4 {
             let q = tp.qerr();
             self.between.push(tp.utc_ns(self.leap_s).map(|t| (t, q)));
         }
     }
 
     pub fn on_zda(&mut self, label: Result<Ns, &'static str>) {
-        if self.source == Source::Zda {
+        if self.source == Source::Zda && self.between.len() < 4 {
             self.between.push(label.map(|t| (t, None)));
         }
     }

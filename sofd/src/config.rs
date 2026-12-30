@@ -126,10 +126,12 @@ pub struct Receiver {
     pub i2c_addr: Option<u8>,
     /// Most bytes per I2C transfer (16).
     pub i2c_max_transfer: Option<usize>,
-    /// A /dev/pps device, or `pps_gpio`: a Raspberry Pi GPIO polled around each pulse.
-    /// Neither: no pulses.
-    pub pps: Option<String>,
-    pub pps_gpio: Option<u8>,
+    /// A /dev/pps device, or `pps_gpio`: a GPIO polled around each pulse.
+    /// Unset falls back to `gnss.defaults`; `null` disables inherited pulses.
+    #[serde(deserialize_with = "nullable")]
+    pub pps: Option<Option<String>>,
+    #[serde(deserialize_with = "nullable")]
+    pub pps_gpio: Option<Option<u8>>,
     #[serde(deserialize_with = "nullable")]
     pub serial_delay_ns: Option<Option<i64>>,
     pub baud: Option<u32>,
@@ -150,7 +152,7 @@ pub struct Receiver {
 
 impl Receiver {
     fn has_pulses(&self) -> bool {
-        self.pps.is_some() || self.pps_gpio.is_some()
+        self.pps.as_ref().is_some_and(Option::is_some) || self.pps_gpio.is_some_and(|g| g.is_some())
     }
 
     /// Named by a tty or an I2C bus, not a USB module's options.
@@ -172,6 +174,8 @@ impl Receiver {
             fix: self.fix,
             chrony: self.chrony.clone(),
             serial_delay_ns: self.serial_delay_ns,
+            pps: self.pps.clone(),
+            pps_gpio: self.pps_gpio,
             ..BoardOptions::default()
         }
     }
@@ -252,6 +256,12 @@ pub struct BoardOptions {
     /// this much after the epoch.
     #[serde(deserialize_with = "nullable")]
     pub serial_delay_ns: Option<Option<i64>>,
+    /// Default PPS source (`/dev/ppsN` or polled GPIO) for receivers without one
+    /// and bare-PPS (`pulse=1`) fallback to chrony when no GNSS receiver is active.
+    #[serde(deserialize_with = "nullable")]
+    pub pps: Option<Option<String>>,
+    #[serde(deserialize_with = "nullable")]
+    pub pps_gpio: Option<Option<u8>>,
 }
 
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
@@ -467,12 +477,29 @@ impl Gnss {
         Board { serial_delay_ns: None, ..self.merge(serial, self.boards.get(serial).cloned().unwrap_or_default()) }
     }
 
+    /// Default PPS source from `gnss.defaults` (`pps` or `pps_gpio`), used as a
+    /// bare-PPS fallback to chrony and inherited by receivers that don't override it.
+    pub fn default_pps(&self) -> (Option<&str>, Option<u8>) {
+        (self.defaults.pps.as_ref().and_then(Option::as_deref), self.defaults.pps_gpio.flatten())
+    }
+
+    /// Effective PPS source for receiver `name` (explicit override, else `gnss.defaults`).
+    /// Setting `"pps": null` or `"pps_gpio": null` on a receiver disables inherited pulses.
+    pub fn receiver_pps(&self, name: &str) -> (Option<String>, Option<u8>) {
+        if let Some(r) = self.receivers.get(name) {
+            if r.pps.is_some() || r.pps_gpio.is_some() {
+                return (r.pps.clone().flatten(), r.pps_gpio.flatten());
+            }
+        }
+        (self.defaults.pps.clone().flatten(), self.defaults.pps_gpio.flatten())
+    }
+
     /// Board-only options (`div`, `sof_delay_ns`, `firmware`) don't apply.
     pub fn receiver(&self, name: &str) -> Board {
         let r = self.receivers.get(name);
         let b = self.merge(name, r.map(Receiver::options).unwrap_or_default());
-        let pulses = r.is_some_and(Receiver::has_pulses);
-        Board { div: None, sof_delay_ns: None, firmware: None, serial_delay_ns: b.serial_delay_ns.filter(|_| !pulses), ..b }
+        let explicit_pulses = r.is_some_and(Receiver::has_pulses);
+        Board { div: None, sof_delay_ns: None, firmware: None, serial_delay_ns: b.serial_delay_ns.filter(|_| !explicit_pulses), ..b }
     }
 
     fn merge(&self, serial: &str, b: BoardOptions) -> Board {
@@ -568,6 +595,17 @@ impl Config {
         if let Some(serial) = self.gnss.boards.iter().find_map(|(k, b)| b.serial_delay_ns.map(|_| k)) {
             anyhow::bail!("gnss.boards.{serial}.serial_delay_ns: boards have pulses, this is for receivers without");
         }
+        if let Some(serial) = self.gnss.boards.iter().find_map(|(k, b)| (b.pps.is_some() || b.pps_gpio.is_some()).then_some(k)) {
+            anyhow::bail!("gnss.boards.{serial}: pps and pps_gpio are for receivers/defaults, not sofgnss boards");
+        }
+        let d_pps = self.gnss.defaults.pps.as_ref().and_then(Option::as_deref);
+        let d_gpio = self.gnss.defaults.pps_gpio.flatten();
+        if (d_pps.is_some() && d_gpio.is_some()) || d_pps.is_some_and(str::is_empty) {
+            anyhow::bail!("gnss.defaults: give at most one of pps or pps_gpio (non-empty)");
+        }
+        if d_gpio.is_some_and(|n| n > 117) {
+            anyhow::bail!("gnss.defaults.pps_gpio must be a GPIO number (0-117)");
+        }
         for (name, r) in &self.gnss.receivers {
             if name.is_empty() || name.contains(['/', '+', '#']) {
                 anyhow::bail!("gnss.receivers: name {name:?} must be non-empty, without '/' or wildcards");
@@ -576,9 +614,6 @@ impl Config {
                 anyhow::bail!("gnss.receivers.{name}: also a board in gnss.boards");
             }
             let pulses = r.has_pulses();
-            if !r.is_wired() && pulses {
-                anyhow::bail!("gnss.receivers.{name}: pps and pps_gpio need a tty or i2c (without one these are a USB module's options)");
-            }
             if !r.tty.is_empty() && !r.i2c.is_empty() {
                 anyhow::bail!("gnss.receivers.{name}: give tty or i2c, not both");
             }
@@ -592,14 +627,16 @@ impl Config {
             if r.i2c_max_transfer.is_some_and(|m| !(4..=8192).contains(&m)) {
                 anyhow::bail!("gnss.receivers.{name}.i2c_max_transfer must be 4..8192");
             }
-            if (r.pps.is_some() && r.pps_gpio.is_some()) || r.pps.as_ref().is_some_and(|p| p.is_empty()) {
+            let r_pps = r.pps.as_ref().and_then(Option::as_deref);
+            let r_gpio = r.pps_gpio.flatten();
+            if (r_pps.is_some() && r_gpio.is_some()) || r_pps.is_some_and(str::is_empty) {
                 anyhow::bail!("gnss.receivers.{name}: give at most one of pps or pps_gpio");
             }
             if r.serial_delay_ns.flatten().is_some() && pulses {
                 anyhow::bail!("gnss.receivers.{name}.serial_delay_ns is for receivers without pulses");
             }
-            if r.pps_gpio.is_some_and(|n| n > 53) {
-                anyhow::bail!("gnss.receivers.{name}.pps_gpio must be a GPIO number (0-53)");
+            if r_gpio.is_some_and(|n| n > 117) {
+                anyhow::bail!("gnss.receivers.{name}.pps_gpio must be a GPIO number (0-117)");
             }
         }
         let receivers = self.gnss.receivers.iter().map(|(k, r)| (format!("gnss.receivers.{k}"), r.options(), self.gnss.receiver(k)));
@@ -743,12 +780,25 @@ mod tests {
         .unwrap();
         let r = c.gnss.receiver("ttyS0");
         assert_eq!((r.baud, r.initial_baud, r.div, r.chrony.as_deref()), (115_200, 38_400, None, Some(Path::new("/run/c.ttyS0.sock"))));
-        assert_eq!(c.gnss.receivers["ttyS0"].pps.as_deref(), Some("/dev/pps0"));
+        assert_eq!(c.gnss.receivers["ttyS0"].pps.as_ref().and_then(Option::as_deref), Some("/dev/pps0"));
         let c = Config::parse(r#"{"gnss":{"receivers":{"g":{"tty":"/dev/ttyAMA3","pps_gpio":20}}}}"#).unwrap();
-        assert_eq!(c.gnss.receivers["g"].pps_gpio, Some(20));
+        assert_eq!(c.gnss.receivers["g"].pps_gpio, Some(Some(20)));
         let c = Config::parse(r#"{"gnss":{"receivers":{"i":{"i2c":"/dev/i2c-1","i2c_addr":67,"i2c_max_transfer":32,"pps_gpio":20}}}}"#).unwrap();
         let r = &c.gnss.receivers["i"];
         assert_eq!((r.i2c.as_str(), r.i2c_addr, r.i2c_max_transfer, r.is_wired()), ("/dev/i2c-1", Some(67), Some(32), true));
+        // Default PPS in gnss.defaults (including Zynq GPIO 84) + per-receiver override & opt-out.
+        let c = Config::parse(
+            r#"{"gnss":{"defaults":{"pps_gpio":84,"serial_delay_ns":38000000,"chrony":"/run/c.sock"},
+                "receivers":{"a":{"tty":"/dev/ttyS0"},"b":{"tty":"/dev/ttyS1","pps_gpio":null},"c":{"pps":"/dev/pps0"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.gnss.default_pps(), (None, Some(84)));
+        assert_eq!(c.gnss.receiver_pps("a"), (None, Some(84)));
+        assert_eq!(c.gnss.receiver_pps("usb-1-1"), (None, Some(84)));
+        assert_eq!(c.gnss.receiver_pps("b"), (None, None));
+        assert_eq!(c.gnss.receiver_pps("c"), (Some("/dev/pps0".into()), None));
+        assert_eq!(c.gnss.receiver("a").serial_delay_ns, Some(38_000_000));
+        assert_eq!(c.gnss.receiver("c").serial_delay_ns, None);
         // Without pulses, and the options of a USB module.
         let c = Config::parse(
             r#"{"gnss":{"usb_receivers":"all","defaults":{"chrony":"/run/c.sock"},
@@ -794,7 +844,10 @@ mod tests {
             r#"{"gnss":{"defaults":{"constellations":["gps","gps"]}}}"#,
             r#"{"gnss":{"defaults":{"constellations":["gps","navic"]}}}"#,
             r#"{"gnss":{"defaults":{"constellations":[]}}}"#,
-            r#"{"gnss":{"receivers":{"a":{"pps":"/dev/pps0"}}}}"#,
+            r#"{"gnss":{"defaults":{"pps":"/dev/pps0","pps_gpio":84}}}"#,
+            r#"{"gnss":{"defaults":{"pps":""}}}"#,
+            r#"{"gnss":{"defaults":{"pps_gpio":118}}}"#,
+            r#"{"gnss":{"boards":{"A":{"pps_gpio":84}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":""}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","i2c":"/dev/i2c-1"}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","i2c_addr":66}}}}"#,
@@ -807,7 +860,7 @@ mod tests {
             r#"{"gnss":{"boards":{"A":{"serial_delay_ns":0}}}}"#,
             r#"{"gnss":{"usb_receivers":"some"}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":"/dev/pps0","pps_gpio":20}}}}"#,
-            r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps_gpio":60}}}}"#,
+            r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps_gpio":118}}}}"#,
             r#"{"gnss":{"receivers":{"a/b":{"tty":"/dev/ttyS0","pps":"/dev/pps0"}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":"/dev/pps0","div":5}}}}"#,
             r#"{"gnss":{"receivers":{"a":{"tty":"/dev/ttyS0","pps":"/dev/pps0","baud":1234}}}}"#,

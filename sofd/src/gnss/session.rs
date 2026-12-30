@@ -254,6 +254,7 @@ pub struct Session {
     /// Since when NAV-STATUS reports a fix.
     fix_since: Option<Ns>,
     leap_warned: bool,
+    last_pulse_at: Option<Ns>,
     last_accepted: Option<Ns>,
     /// A pulse was accepted within LOCK_TIMEOUT. Only then can the board be a reference.
     locked: bool,
@@ -314,6 +315,7 @@ impl Session {
             last_nav_status: None,
             fix_since: None,
             leap_warned: false,
+            last_pulse_at: None,
             last_accepted: None,
             locked: false,
             burst: None,
@@ -538,6 +540,7 @@ impl Session {
     }
 
     pub fn on_pulse_with_data(&mut self, tick: u64, rx_idle_ms: u32, user_data: Vec<u8>, now: Ns, out: &mut Output) {
+        self.last_pulse_at = Some(now);
         if let Some(l) = &mut self.labeler {
             let mut decisions: Vec<PpsDecision> = vec![];
             let mut tags = vec![];
@@ -643,6 +646,10 @@ impl Session {
     /// Serial timing: the epoch at `utc` began the output that started at the last burst.
     fn on_epoch(&mut self, utc: Result<Ns, &'static str>, now: Ns, out: &mut Output) {
         let (Some(delay), Some((start, quiet_ms))) = (self.cfg.serial_delay_ns, self.burst) else { return };
+        // If real pulses are arriving on an inherited default PPS, prefer them over serial timing.
+        if self.cfg.pps && self.last_pulse_at.is_some_and(|t| now - t < 3_000_000_000) {
+            return;
+        }
         if !matches!(self.rx, Rx::Running { .. } | Rx::Fallback { .. } | Rx::Passive { .. }) {
             return;
         }

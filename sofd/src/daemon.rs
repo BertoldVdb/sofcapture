@@ -78,6 +78,9 @@ pub enum Msg {
     Board { serial: String, id: u64, out: BoardOut },
     /// Virtual GNSS/SOF/PPS board connected over `gnss.socket`.
     SocketBoard { hello: tlv::Hello, stream: UnixStream, leftover: Vec<u8> },
+    /// Bare PPS fallback pulse (`gnss.defaults.pps` / `pps_gpio`).
+    RawPps { id: u64, t_realtime_ns: Ns, raw_ns: Ns },
+    RawPpsEnded { id: u64, reason: String },
     Mqtt(mqtt::In),
 }
 
@@ -220,12 +223,21 @@ const KERNEL_PPS_UNC_NS: Ns = 3_000;
 /// Without pulses: when its output arrived.
 const SERIAL_UNC_NS: Ns = 10_000_000;
 
-fn pps_spec(r: &config::Receiver) -> Option<device::PpsSpec> {
-    match (&r.pps, r.pps_gpio) {
-        (Some(p), _) => Some(device::PpsSpec::Device(p.clone())),
+fn pps_spec_from(pps: Option<String>, gpio: Option<u8>) -> Option<device::PpsSpec> {
+    match (pps, gpio) {
+        (Some(p), _) => Some(device::PpsSpec::Device(p)),
         (None, Some(n)) => Some(device::PpsSpec::Gpio(n)),
         (None, None) => None,
     }
+}
+
+struct RawPpsSlot {
+    spec: device::PpsSpec,
+    name: String,
+    chrony: PathBuf,
+    worker: Option<device::RawPps>,
+    retry_at: Instant,
+    backoff: Duration,
 }
 
 fn wire(r: &config::Receiver) -> device::Wire {
@@ -328,6 +340,7 @@ pub struct Daemon {
     start_failed: BTreeMap<String, StartFailed>,
     slots: BTreeMap<String, Slot>,
     receivers: BTreeMap<String, RecvSlot>,
+    raw_pps: Option<RawPpsSlot>,
     hub: Hub,
     /// controller -> the board feeding its GNSS reference
     board_refs: BTreeMap<String, Arc<Feed>>,
@@ -394,8 +407,23 @@ impl Daemon {
             .receivers
             .iter()
             .filter(|(_, r)| r.is_wired())
-            .map(|(n, r)| (n.clone(), RecvSlot::new(n, wire(r), pps_spec(r), None, now)))
+            .map(|(n, r)| {
+                let (p, g) = gnss.receiver_pps(n);
+                (n.clone(), RecvSlot::new(n, wire(r), pps_spec_from(p, g), None, now))
+            })
             .collect();
+        let raw_pps = {
+            let (dp, dg) = gnss.default_pps();
+            let spec = pps_spec_from(dp.map(String::from), dg);
+            let chrony = gnss.board("").chrony;
+            spec.zip(chrony).map(|(spec, chrony)| {
+                let name = match &spec {
+                    device::PpsSpec::Device(p) => format!("pps:{p}"),
+                    device::PpsSpec::Gpio(n) => format!("pps:gpio{n}"),
+                };
+                RawPpsSlot { spec, name, chrony, worker: None, retry_at: now, backoff: Duration::ZERO }
+            })
+        };
         Self {
             opts,
             usb_watch,
@@ -409,6 +437,7 @@ impl Daemon {
             start_failed: BTreeMap::new(),
             slots: BTreeMap::new(),
             receivers,
+            raw_pps,
             hub: Hub::default(),
             board_refs: BTreeMap::new(),
             refs: BTreeMap::new(),
@@ -482,6 +511,7 @@ impl Daemon {
 
     fn shutdown(&mut self) {
         self.tlv_listener = None;
+        self.raw_pps = None;
         let (b, s) = (self.slots.values().filter(|s| s.board.is_some()).count(), self.samplers.len());
         if b + s > 0 {
             info!("stopping {b} board(s), {s} sampler(s)");
@@ -577,6 +607,8 @@ impl Daemon {
                 }
             }
             Msg::SocketBoard { hello, stream, leftover } => self.on_socket_board(hello, stream, leftover),
+            Msg::RawPps { id, t_realtime_ns, raw_ns } => self.on_raw_pps(id, t_realtime_ns, raw_ns),
+            Msg::RawPpsEnded { id, reason } => self.on_raw_pps_ended(id, reason),
             Msg::Mqtt(i) => self.on_mqtt(i),
         }
     }
@@ -1328,9 +1360,11 @@ impl Daemon {
             self.set_receiver_status(&name, json!({"state": "absent"}));
         }
         for (name, (tty, port)) in found {
+            let (p, g) = self.gnss.receiver_pps(&name);
+            let pps = pps_spec_from(p, g);
             let r = self.receivers.entry(name.clone()).or_insert_with(|| {
                 info!("{name}: u-blox receiver on USB port {port}");
-                RecvSlot::new(&name, device::Wire::Tty(tty.clone()), None, Some(port.clone()), now)
+                RecvSlot::new(&name, device::Wire::Tty(tty.clone()), pps, Some(port.clone()), now)
             });
             r.present = true;
             // Re-enumerated before the old session noticed.
@@ -1341,7 +1375,49 @@ impl Daemon {
             }
         }
         self.open_receivers();
+        self.open_raw_pps();
         self.assign_host_feeds();
+    }
+
+    fn open_raw_pps(&mut self) {
+        let Some(rp) = &mut self.raw_pps else { return };
+        let now = Instant::now();
+        if rp.worker.is_some() || now < rp.retry_at {
+            return;
+        }
+        match device::spawn_raw_pps(&rp.spec, self.opts.sampler.rt_prio, &self.tx) {
+            Ok(w) => {
+                rp.worker = Some(w);
+                rp.backoff = Duration::ZERO;
+            }
+            Err(e) => {
+                rp.backoff = backoff(rp.backoff);
+                rp.retry_at = now + rp.backoff;
+                warn!("{}: {e:#}; retrying in {} s", rp.name, rp.backoff.as_secs());
+            }
+        }
+    }
+
+    fn on_raw_pps(&mut self, id: u64, t_realtime_ns: Ns, raw_ns: Ns) {
+        let Some(rp) = &self.raw_pps else { return };
+        if rp.worker.as_ref().is_none_or(|w| w.id != id) {
+            return;
+        }
+        let path = rp.chrony.clone();
+        let name = rp.name.clone();
+        let _ = self.chrony.send_pulse(&path, &name, Priority::RawPps, t_realtime_ns, raw_ns);
+    }
+
+    fn on_raw_pps_ended(&mut self, id: u64, reason: String) {
+        let Some(rp) = &mut self.raw_pps else { return };
+        if rp.worker.as_ref().is_none_or(|w| w.id != id) {
+            return;
+        }
+        rp.worker = None;
+        rp.backoff = backoff(rp.backoff);
+        rp.retry_at = Instant::now() + rp.backoff;
+        self.chrony.release(&rp.name);
+        warn!("{}: {reason}; retrying in {} s", rp.name, rp.backoff.as_secs());
     }
 
     /// The topic names the board or receiver, so the message does not.
@@ -1388,7 +1464,8 @@ impl Daemon {
                     self.receivers[name].clock.push(tick, utc);
                 }
                 if let Some((t_realtime_ns, t_gnss_ns)) = point {
-                    self.receiver_to_chrony(name, chrony::Point { t_realtime_ns, t_gnss_ns });
+                    let prio = if ev["source"].as_str() == Some("serial") { Priority::Serial } else { Priority::Pps };
+                    self.receiver_to_chrony(name, prio, chrony::Point { t_realtime_ns, t_gnss_ns });
                 }
             }
             // Receivers have no calibration output.
@@ -1418,9 +1495,8 @@ impl Daemon {
         }
     }
 
-    fn receiver_to_chrony(&mut self, name: &str, p: chrony::Point) {
+    fn receiver_to_chrony(&mut self, name: &str, prio: Priority, p: chrony::Point) {
         let Some(path) = self.gnss.receiver(name).chrony else { return };
-        let prio = if self.receivers[name].pps.is_some() { Priority::Pps } else { Priority::Serial };
         let busy = match self.chrony.send(&path, name, prio, p, clock::raw()) {
             Sent::Ok => None,
             Sent::Busy(owner) => Some(owner),
