@@ -223,6 +223,18 @@ pub fn set_fifo(prio: i32) -> std::io::Result<()> {
     }
 }
 
+/// Normal (`SCHED_OTHER`) scheduling for the calling thread.
+pub fn set_other() -> std::io::Result<()> {
+    // SAFETY: sched_param is plain data (musl adds extra fields).
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    param.sched_priority = 0;
+    // SAFETY: the calling thread and a valid param.
+    match unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param) } {
+        0 => Ok(()),
+        e => Err(std::io::Error::from_raw_os_error(e)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     id: &str,

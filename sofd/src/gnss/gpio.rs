@@ -21,10 +21,14 @@ const ZYNQ_GPIO_LEN: usize = 0x1000;
 const ZYNQ_DATA_RO: [usize; 4] = [0x60, 0x64, 0x68, 0x6C];
 /// The edge is looked for this far either side of its prediction.
 const WINDOW_NS: Ns = 300_000;
+/// Cap on the widened spin window right after coarse search catches an edge.
+const MAX_FIRST_WINDOW_NS: Ns = 5_000_000;
 /// Misses in a row before searching the whole second again.
 const MAX_MISSES: u32 = 3;
-/// Between reads while searching for the first edge.
-const SEARCH_STEP_NS: i64 = 20_000;
+/// Between reads while coarsely searching for the first edge (under SCHED_OTHER).
+/// 2 ms catches any PPS pulse >= 4 ms while keeping idle CPU ~3% even on a
+/// 150 MHz Cortex-A9 when no PPS signal is connected.
+const SEARCH_STEP_NS: i64 = 2_000_000;
 /// SCHED_FIFO priority without `sampler.rt_prio`.
 const DEFAULT_PRIO: i32 = 60;
 
@@ -194,26 +198,49 @@ fn sleep_until_raw(raw: Ns) {
 }
 
 fn run(regs: &Regs, pin: u8, prio: i32, out: &Sender<Edge>, stop: &AtomicBool) {
-    if let Err(e) = crate::sampler::set_fifo(prio) {
-        warn!("pps gpio{pin}: no SCHED_FIFO priority {prio} ({e}); edges may be lost to preemption");
-    }
+    // Probe SCHED_FIFO capability once so any warning is logged at startup,
+    // then immediately drop back to SCHED_OTHER while searching so an absent
+    // PPS signal can never starve kernel workers on the pinned CPU.
+    let has_fifo = match crate::sampler::set_fifo(prio) {
+        Ok(()) => {
+            let _ = crate::sampler::set_other();
+            true
+        }
+        Err(e) => {
+            warn!("pps gpio{pin}: no SCHED_FIFO priority {prio} ({e}); edges may be lost to preemption");
+            false
+        }
+    };
     pin_to_last_cpu();
+    let mut in_fifo = false;
     let mut predicted: Option<Ns> = None;
+    let mut window_ns = WINDOW_NS;
     let mut misses = 0;
     let mut ticks = clock::Ticks::new();
     let mut min_read = u64::MAX;
     while !stop.load(Ordering::Relaxed) {
         let Some(p) = predicted else {
-            // Only to 20 us: it predicts the next edge but is not reported.
-            predicted = search(regs, pin, stop).map(|e| e.raw_ns + 1_000_000_000);
+            if in_fifo {
+                let _ = crate::sampler::set_other();
+                in_fifo = false;
+            }
+            // Coarse search under SCHED_OTHER: predicts the next edge (not reported).
+            if let Some((mid_ns, half_err_ns)) = search(regs, pin, stop) {
+                predicted = Some(mid_ns + 1_000_000_000);
+                window_ns = (WINDOW_NS + half_err_ns).min(MAX_FIRST_WINDOW_NS);
+            }
             continue;
         };
-        sleep_until_raw(p - WINDOW_NS);
+        if has_fifo && !in_fifo && crate::sampler::set_fifo(prio).is_ok() {
+            in_fifo = true;
+        }
+        sleep_until_raw(p - window_ns);
         ticks.calibrate();
-        let edge = spin(regs, pin, p + WINDOW_NS, &ticks, &mut min_read);
+        let edge = spin(regs, pin, p + window_ns, &ticks, &mut min_read);
         match edge {
             Some(e) => {
                 misses = 0;
+                window_ns = WINDOW_NS;
                 predicted = Some(e.raw_ns + 1_000_000_000);
                 if out.send(e).is_err() {
                     return;
@@ -221,6 +248,7 @@ fn run(regs: &Regs, pin: u8, prio: i32, out: &Sender<Edge>, stop: &AtomicBool) {
             }
             None => {
                 misses += 1;
+                window_ns = WINDOW_NS;
                 predicted = match predicted {
                     Some(p) if misses < MAX_MISSES => Some(p + 1_000_000_000),
                     _ => None,
@@ -230,18 +258,27 @@ fn run(regs: &Regs, pin: u8, prio: i32, out: &Sender<Edge>, stop: &AtomicBool) {
     }
 }
 
-/// Reads every SEARCH_STEP_NS for up to 1.5 s; the edge only to that step.
-fn search(regs: &Regs, pin: u8, stop: &AtomicBool) -> Option<Edge> {
-    let end = clock::raw() + 1_500_000_000;
+/// Reads every SEARCH_STEP_NS for up to 1.5 s under SCHED_OTHER.
+/// Returns `(mid_raw_ns, half_err_ns)` bracketing the first rising edge.
+fn search(regs: &Regs, pin: u8, stop: &AtomicBool) -> Option<(Ns, Ns)> {
+    let start = clock::raw();
+    let end = start + 1_500_000_000;
+    let mono_off = clock::offset_from_raw(clock::mono);
     let mut was_high = true;
-    while clock::raw() < end && !stop.load(Ordering::Relaxed) {
+    let mut prev_t = start;
+    while !stop.load(Ordering::Relaxed) {
         let t = clock::raw();
+        if t >= end {
+            break;
+        }
         let high = regs.level(pin);
         if high && !was_high {
-            return Some(Edge { raw_ns: t, realtime_ns: t + clock::offset_from_raw(clock::realtime) });
+            let dt = (t - prev_t).clamp(0, MAX_FIRST_WINDOW_NS);
+            return Some((prev_t + dt / 2, dt / 2));
         }
         was_high = high;
-        sleep_until_raw(t + SEARCH_STEP_NS);
+        prev_t = t;
+        clock::sleep_until_mono(clock::raw() + mono_off + SEARCH_STEP_NS);
     }
     None
 }
