@@ -325,7 +325,7 @@ impl Backend for CiHdrc {
         let read = || (regs.read32(off) >> shift) & mask;
 
         let deadline = tk.of_raw(clock::raw() + 2_000_000 + target_edges as Ns * unit_ns as Ns);
-        let slack = tk.of_raw(tk.raw(0) + 1000);
+        let slack = tk.of_ns(1000);
         let mut best: Option<RawSample> = None;
         let mut found = 0;
         let mut t_prev = tk.read();
@@ -339,6 +339,9 @@ impl Backend for CiHdrc {
             min_read = min_read.min(t_next - t_cur);
             let clean = t_next - t_prev <= 4 * min_read + slack;
             if v != v_prev && v == (v_prev + 1) & mask && clean {
+                if !tk.is_valid() {
+                    return Ok(None);
+                }
                 // ChipIdea HDRC pre-increments FRINDEX by one tick (1 ms in FS,
                 // 125 us in HS) ahead of the SOF going out on the bus, so the
                 // edge v_prev -> v coincides with the bus start of frame v_prev.

@@ -255,13 +255,17 @@ fn spin(regs: &Regs, pin: u8, end: Ns, ticks: &clock::Ticks, min_read: &mut u64)
         debug!("pps gpio{pin}: high at the window start");
         return None;
     }
-    let slack = ticks.of_raw(ticks.raw(0) + 1000);
+    let slack = ticks.of_ns(1000);
     loop {
         let c0 = ticks.read();
         let high = regs.level(pin);
         let c1 = ticks.read();
         *min_read = (*min_read).min(c1 - c0);
         if high {
+            if !ticks.is_valid() {
+                debug!("pps gpio{pin}: counter rate changed during spin");
+                return None;
+            }
             let width = c1 - last_low;
             // Much longer than two reads: preempted in between, the edge is anywhere in there.
             if width > 4 * *min_read + slack {
