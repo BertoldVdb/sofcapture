@@ -19,6 +19,7 @@ pub const SIM_ID: &str = "sim0";
 pub enum BackendKind {
     XhciMfindex,
     Dwc2Hfnum,
+    CiHdrcFrindex,
     /// No register access: usb_get_current_frame_number() via the sofclock module.
     KernelFrameNumber,
     Sim,
@@ -135,6 +136,7 @@ fn backend_for_driver(driver: &str) -> BackendKind {
             BackendKind::XhciMfindex
         }
         "dwc_otg" | "dwc2" => BackendKind::Dwc2Hfnum,
+        "ci_hdrc" => BackendKind::CiHdrcFrindex,
         _ => BackendKind::KernelFrameNumber,
     }
 }

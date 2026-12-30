@@ -56,7 +56,7 @@ pub fn open(c: &Controller, overrides: &[MmioOverride], edges: u32, irq_off_max_
             info!("{}: using the generic fallback, usb_get_current_frame_number() (driver '{}')", c.id, c.driver);
             return Ok(Box::new(k));
         }
-        BackendKind::XhciMfindex | BackendKind::Dwc2Hfnum => {}
+        BackendKind::XhciMfindex | BackendKind::Dwc2Hfnum | BackendKind::CiHdrcFrindex => {}
     }
     let direct = || -> Result<Box<dyn Backend>> {
         let r = discovery::mmio_region(c, overrides)?;
@@ -64,6 +64,7 @@ pub fn open(c: &Controller, overrides: &[MmioOverride], edges: u32, irq_off_max_
         Ok(match kind {
             BackendKind::XhciMfindex => Box::new(Xhci::new(regs, edges.max(1))?),
             BackendKind::Dwc2Hfnum => Box::new(Dwc2::new(regs)?),
+            BackendKind::CiHdrcFrindex => Box::new(CiHdrc::new(regs, edges.max(1))?),
             BackendKind::Sim | BackendKind::KernelFrameNumber => unreachable!(),
         })
     };
@@ -237,6 +238,135 @@ impl Backend for Dwc2 {
             unc_ns: (width + 1) / 2 + (unit_ns / frint) as Ns,
             unit_ns,
         }))
+    }
+}
+
+const CI_ID: usize = 0x000;
+const CI_CAPLENGTH: usize = 0x100;
+const CI_USBSTS_HCH: u32 = 1 << 12;
+const CI_PORTSC1_PE: u32 = 1 << 2;
+const CI_USBMODE_HOST: u32 = 0x3;
+
+/// ChipIdea HDRC (Zynq-7000, i.MX, etc.), host mode.
+///
+/// FRINDEX is a free-running 14-bit counter whose upper 11 bits [13:3] are the
+/// bus SOF frame number (0..2047). At High-Speed (PORTSC1.PSPD == 2) it steps
+/// by 1 every 125 us (14-bit counter); at Full/Low-Speed the embedded TT steps
+/// it by 8 every 1 ms, so FRINDEX >> 3 is an 11-bit counter.
+pub struct CiHdrc {
+    regs: Mmio,
+    ticks: Ticks,
+    usbsts: usize,
+    frindex: usize,
+    portsc1: usize,
+    usbmode: usize,
+    edges: u32,
+    bits: u32,
+}
+
+impl CiHdrc {
+    pub fn new(regs: Mmio, edges: u32) -> Result<Self> {
+        if regs.len() < CI_CAPLENGTH + 4 {
+            bail!("ChipIdea register window of {:#x} bytes is too short", regs.len());
+        }
+        let id = regs.read32(CI_ID);
+        if (id & 0x3f) != ((!(id >> 8)) & 0x3f) {
+            bail!("registers do not look like ChipIdea HDRC (ID {id:#010x})");
+        }
+        let cap = regs.read32(CI_CAPLENGTH);
+        let caplen = (cap & 0xff) as usize;
+        let version = cap >> 16;
+        let op = CI_CAPLENGTH + caplen;
+        if caplen < 0x40 || !(0x0095..=0x0110).contains(&version) {
+            bail!("ChipIdea EHCI header unexpected (CAPLENGTH {caplen:#x}, HCIVERSION {version:#x})");
+        }
+        if op + 0x6c > regs.len() {
+            bail!("ChipIdea operational registers at {op:#x} lie outside the mapped {:#x} bytes", regs.len());
+        }
+        Ok(Self {
+            usbsts: op + 0x04,
+            frindex: op + 0x0c,
+            portsc1: op + 0x44,
+            usbmode: op + 0x68,
+            regs,
+            edges,
+            bits: COUNTER_BITS,
+            ticks: Ticks::new(),
+        })
+    }
+}
+
+impl Backend for CiHdrc {
+    fn counter_bits(&self) -> Option<u32> {
+        Some(self.bits)
+    }
+
+    fn sample(&mut self) -> Result<Option<RawSample>> {
+        let mode = self.regs.read32(self.usbmode) & 0x3;
+        if mode != CI_USBMODE_HOST {
+            bail!("ChipIdea core is not in host mode (USBMODE {mode:#x}); only host mode is supported");
+        }
+        if self.regs.read32(self.usbsts) & CI_USBSTS_HCH != 0 {
+            bail!("controller halted (USBSTS.HCH); FRINDEX is not running");
+        }
+        let portsc = self.regs.read32(self.portsc1);
+        if portsc & CI_PORTSC1_PE == 0 {
+            bail!("root port not enabled (no device attached?); no SOFs are sent");
+        }
+        let hs = ((portsc >> 26) & 3) == 2;
+        let (unit_ns, bits, shift, target_edges) =
+            if hs { (HS_UNIT_NS, COUNTER_BITS, 0u32, self.edges) } else { (FS_UNIT_NS, 11u32, 3u32, 1u32) };
+        let mask = (1u32 << bits) - 1;
+        self.bits = bits;
+
+        self.ticks.calibrate();
+        let (regs, tk) = (&self.regs, &self.ticks);
+        let off = self.frindex;
+        let read = || (regs.read32(off) >> shift) & mask;
+
+        let deadline = tk.of_raw(clock::raw() + 2_000_000 + target_edges as Ns * unit_ns as Ns);
+        let slack = tk.of_raw(tk.raw(0) + 1000);
+        let mut best: Option<RawSample> = None;
+        let mut found = 0;
+        let mut t_prev = tk.read();
+        let mut v_prev = read();
+        let v_start = v_prev;
+        let mut t_cur = tk.read();
+        let mut min_read = t_cur - t_prev;
+        loop {
+            let v = read();
+            let t_next = tk.read();
+            min_read = min_read.min(t_next - t_cur);
+            let clean = t_next - t_prev <= 4 * min_read + slack;
+            if v != v_prev && v == (v_prev + 1) & mask && clean {
+                // ChipIdea HDRC pre-increments FRINDEX by one tick (1 ms in FS,
+                // 125 us in HS) ahead of the SOF going out on the bus, so the
+                // edge v_prev -> v coincides with the bus start of frame v_prev.
+                let s = RawSample {
+                    counter: v_prev,
+                    t_ns: tk.raw(t_prev + (t_next - t_prev) / 2),
+                    unc_ns: (tk.ns(t_next - t_prev) + 1) / 2,
+                    unit_ns,
+                };
+                if best.as_ref().is_none_or(|b| s.unc_ns < b.unc_ns) {
+                    best = Some(s);
+                }
+                found += 1;
+                if found >= target_edges {
+                    break;
+                }
+            }
+            t_prev = t_cur;
+            t_cur = t_next;
+            v_prev = v;
+            if t_next > deadline {
+                break;
+            }
+        }
+        if best.is_none() && read() == v_start {
+            bail!("FRINDEX is not advancing");
+        }
+        Ok(best)
     }
 }
 

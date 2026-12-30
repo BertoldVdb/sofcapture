@@ -561,8 +561,8 @@ impl Config {
             anyhow::bail!("sampler.rt_prio must be within 1..=99");
         }
         for (id, c) in &self.controllers {
-            if c.counter_lead_ns.is_some_and(|l| l.abs() > 1_000_000) {
-                anyhow::bail!("controllers.{id}.counter_lead_ns must be within ±1 ms");
+            if c.counter_lead_ns.is_some_and(|l| l.abs() > 2_000_000) {
+                anyhow::bail!("controllers.{id}.counter_lead_ns must be within ±2 ms");
             }
         }
         if let Some(serial) = self.gnss.boards.iter().find_map(|(k, b)| b.serial_delay_ns.map(|_| k)) {
@@ -789,7 +789,7 @@ mod tests {
             r#"{"sampler":{"gnss_window_s":0.5}}"#,
             r#"{"gnss":{"defaults":{"strict":true,"configure":false}}}"#,
             r#"{"gnss":{"defaults":{"leap_seconds":-1}}}"#,
-            r#"{"controllers":{"0000:01:00.0":{"counter_lead_ns":2000000}}}"#,
+            r#"{"controllers":{"0000:01:00.0":{"counter_lead_ns":3000000}}}"#,
             r#"{"gnss":{"defaults":{"constellations":["galileo"]}}}"#,
             r#"{"gnss":{"defaults":{"constellations":["gps","gps"]}}}"#,
             r#"{"gnss":{"defaults":{"constellations":["gps","navic"]}}}"#,

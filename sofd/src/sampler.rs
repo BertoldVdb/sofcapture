@@ -259,7 +259,6 @@ fn run(
     let mut max_raw = 0u32;
     let mut prev: Option<(i64, Ns)> = None;
     let mut prev_raw = 0u32;
-    let counter_bits = backend.counter_bits();
     let mut unit = 0u32;
     let mut last_error: Option<String> = None;
     let mut next = clock::mono();
@@ -348,6 +347,7 @@ fn run(
             discard_tags(&feed);
         }
 
+        let counter_bits = backend.counter_bits();
         let period_est = fit.as_ref().map_or(unit as f64, |f| f.period_ns);
         let mut counter = model::unwrap(prev, s.counter, s.t_ns, period_est, counter_bits);
         // Far off the model means the counter jumped (reset, resume).

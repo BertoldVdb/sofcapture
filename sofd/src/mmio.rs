@@ -32,12 +32,29 @@ impl Mmio {
         let aligned = offset & !(page - 1);
         let delta = (offset - aligned) as usize;
         let map_len = (delta + len + page as usize - 1) & !(page as usize - 1);
-        let off: libc::off_t = aligned
-            .try_into()
-            .context("register address does not fit off_t on this platform")?;
-        // SAFETY: fresh read-only shared mapping of a file we opened; checked below.
-        let map = unsafe {
-            libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), off)
+        // On 32-bit glibc (e.g. ARMv7 Zynq), off_t is signed 32-bit, which
+        // rejects peripheral addresses >= 0x8000_0000 (like Zynq USB0 at
+        // 0xe000_2000). Use mmap64/off64_t there; 64-bit and musl already use
+        // 64-bit off_t.
+        #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32"))]
+        let map = {
+            let off: libc::off64_t = aligned
+                .try_into()
+                .context("register address does not fit off64_t on this platform")?;
+            // SAFETY: fresh read-only shared mapping of a file we opened; checked below.
+            unsafe {
+                libc::mmap64(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), off)
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "32")))]
+        let map = {
+            let off: libc::off_t = aligned
+                .try_into()
+                .context("register address does not fit off_t on this platform")?;
+            // SAFETY: fresh read-only shared mapping of a file we opened; checked below.
+            unsafe {
+                libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), off)
+            }
         };
         if map == libc::MAP_FAILED {
             let err = std::io::Error::last_os_error();
@@ -66,12 +83,22 @@ impl Mmio {
         unsafe {
             std::arch::asm!("isb", options(nostack, preserves_flags))
         };
+        #[cfg(all(target_arch = "arm", target_feature = "v7"))]
+        // SAFETY: barriers only.
+        unsafe {
+            std::arch::asm!("isb", options(nostack, preserves_flags))
+        };
         // SAFETY: bounds and alignment checked above; the mapping lives as long as self.
         let v = unsafe { std::ptr::read_volatile(self.base.add(off) as *const u32) };
         #[cfg(target_arch = "aarch64")]
         // SAFETY: barriers only.
         unsafe {
             std::arch::asm!("dsb ld", options(nostack, preserves_flags))
+        };
+        #[cfg(all(target_arch = "arm", target_feature = "v7"))]
+        // SAFETY: barriers only.
+        unsafe {
+            std::arch::asm!("dsb", options(nostack, preserves_flags))
         };
         u32::from_le(v)
     }
