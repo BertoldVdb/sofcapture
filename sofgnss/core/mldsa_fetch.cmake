@@ -1,4 +1,10 @@
 # Fetch mldsa-native (PQCA FIPS 204 ML-DSA reference C implementation).
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+if(POLICY CMP0169)
+  cmake_policy(SET CMP0169 OLD)
+endif()
 include(FetchContent)
 FetchContent_Declare(mldsa_native
     URL https://github.com/pq-code-package/mldsa-native/archive/refs/tags/v2.1.0.tar.gz

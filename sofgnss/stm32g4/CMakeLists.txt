@@ -5,6 +5,12 @@
 # sofgnss-signed.bin is the OTA image, hybrid-signed with RSA-3072-PSS + ML-DSA-65
 # (sign.py keygen), set with -DSOFGNSS_STM32_RSA_KEY= and -DSOFGNSS_STM32_MLDSA_KEY=.
 cmake_minimum_required(VERSION 3.16)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+if(POLICY CMP0169)
+  cmake_policy(SET CMP0169 OLD)
+endif()
 set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/arm-none-eabi.cmake)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE MinSizeRel)

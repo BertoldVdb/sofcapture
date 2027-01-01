@@ -1,4 +1,10 @@
 # Fetch BearSSL 0.6 for compact bare-metal RSA-3072 public exponentiation (i31).
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+if(POLICY CMP0169)
+  cmake_policy(SET CMP0169 OLD)
+endif()
 include(FetchContent)
 FetchContent_Declare(bearssl
     URL https://www.bearssl.org/bearssl-0.6.tar.gz
