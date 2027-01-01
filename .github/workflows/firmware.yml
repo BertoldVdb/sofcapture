@@ -1,0 +1,291 @@
+name: Firmware
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sign_release:
+        description: Sign with production keys from the firmware-release environment
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ---- Host / daemon tests (always run, never touch signing keys) -----------
+
+  sofd-tests:
+    name: sofd tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cargo test
+        working-directory: sofd
+        run: cargo test
+
+  # ---- Untrusted CI builds (PRs & normal branch pushes, ephemeral keys) -----
+
+  ci-stm32g4:
+    name: CI STM32G4 (ephemeral keys)
+    if: >-
+      !startsWith(github.ref, 'refs/tags/v') &&
+      !(github.event_name == 'workflow_dispatch' && inputs.sign_release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ARM toolchain and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            cmake python3-cryptography
+
+      - name: Generate ephemeral signing keys
+        working-directory: sofgnss
+        run: |
+          umask 077
+          mkdir -p keys
+          python3 stm32g4/sign.py keygen keys/sofgnss_signing_key.pem keys/sofgnss_mldsa65_key.pem
+
+      - name: Build STM32G4 bootloader and app
+        working-directory: sofgnss
+        run: |
+          cmake -S stm32g4 -B stm32g4/build
+          cmake --build stm32g4/build
+
+      - name: Run host C++ tests (verifies built STM32G4 hybrid signatures)
+        working-directory: sofgnss
+        run: |
+          cmake -S test/host -B test/host/build
+          cmake --build test/host/build
+          ./test/host/build/sofgnss_tests
+
+  ci-esp32s3:
+    name: CI ESP32-S3 (ephemeral keys)
+    if: >-
+      !startsWith(github.ref, 'refs/tags/v') &&
+      !(github.event_name == 'workflow_dispatch' && inputs.sign_release)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Generate ephemeral signing keys
+        working-directory: sofgnss
+        run: |
+          . /opt/esp/idf/export.sh >/dev/null
+          umask 077
+          mkdir -p keys
+          espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/sofgnss_signing_key.pem
+          python3 esp32s3/sign_pq.py keygen keys/sofgnss_mldsa65_key.pem
+
+      - name: Build ESP32-S3 firmware
+        working-directory: sofgnss/esp32s3
+        run: |
+          . /opt/esp/idf/export.sh >/dev/null
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Verify RSA-3072 and ML-DSA-65 signatures
+        working-directory: sofgnss
+        run: |
+          . /opt/esp/idf/export.sh >/dev/null
+          python3 -c '
+          data = open("esp32s3/build/sofgnss.bin", "rb").read()
+          assert len(data) > 3360 and (len(data) - 3360) % 4096 == 0
+          open("/tmp/sbv2.bin", "wb").write(data[:-3360])
+          '
+          espsecure.py verify_signature --version 2 --keyfile keys/sofgnss_signing_key.pem /tmp/sbv2.bin
+          rm -f /tmp/sbv2.bin
+          cmake -S test/host -B test/host/build
+          cmake --build test/host/build
+          ./test/host/build/sofgnss_tests
+
+  # ---- Protected release builds (tags v* or manual sign_release=true) -------
+
+  release-stm32g4:
+    name: Release STM32G4 (signed)
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.sign_release)
+    runs-on: ubuntu-latest
+    environment: firmware-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ARM toolchain and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            cmake python3-cryptography
+
+      - name: Write signing keys from environment secrets
+        working-directory: sofgnss
+        env:
+          RSA_KEY: ${{ secrets.SOFGNSS_RSA3072_KEY }}
+          MLDSA_KEY: ${{ secrets.SOFGNSS_MLDSA65_KEY }}
+        run: |
+          set -e
+          if [ -z "$RSA_KEY" ] || [ -z "$MLDSA_KEY" ]; then
+            echo "Missing SOFGNSS_RSA3072_KEY or SOFGNSS_MLDSA65_KEY in firmware-release environment" >&2
+            exit 1
+          fi
+          umask 077
+          mkdir -p keys
+          printf '%s\n' "$RSA_KEY" > keys/sofgnss_signing_key.pem
+          printf '%s\n' "$MLDSA_KEY" > keys/sofgnss_mldsa65_key.pem
+
+      - name: Build signed STM32G4 images
+        working-directory: sofgnss
+        run: |
+          cmake -S stm32g4 -B stm32g4/build
+          cmake --build stm32g4/build
+
+      - name: Verify built STM32G4 hybrid signatures
+        working-directory: sofgnss
+        run: |
+          cmake -S test/host -B test/host/build
+          cmake --build test/host/build
+          ./test/host/build/sofgnss_tests
+
+      - name: Remove signing keys
+        if: always()
+        run: rm -rf sofgnss/keys
+
+      - name: Stage STM32G4 release artifacts
+        run: |
+          mkdir -p dist
+          cp sofgnss/stm32g4/build/sofgnss-signed.bin dist/sofgnss-stm32g4-signed.bin
+          cp sofgnss/stm32g4/build/sofgnss-full.bin   dist/sofgnss-stm32g4-full.bin
+          cp sofgnss/stm32g4/build/boot.bin           dist/sofgnss-stm32g4-boot.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-stm32g4
+          path: dist/*
+          if-no-files-found: error
+
+  release-esp32s3:
+    name: Release ESP32-S3 (signed)
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.sign_release)
+    runs-on: ubuntu-latest
+    environment: firmware-release
+    container:
+      image: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Write signing keys from environment secrets
+        working-directory: sofgnss
+        env:
+          RSA_KEY: ${{ secrets.SOFGNSS_RSA3072_KEY }}
+          MLDSA_KEY: ${{ secrets.SOFGNSS_MLDSA65_KEY }}
+        run: |
+          set -e
+          if [ -z "$RSA_KEY" ] || [ -z "$MLDSA_KEY" ]; then
+            echo "Missing SOFGNSS_RSA3072_KEY or SOFGNSS_MLDSA65_KEY in firmware-release environment" >&2
+            exit 1
+          fi
+          umask 077
+          mkdir -p keys
+          printf '%s\n' "$RSA_KEY" > keys/sofgnss_signing_key.pem
+          printf '%s\n' "$MLDSA_KEY" > keys/sofgnss_mldsa65_key.pem
+
+      - name: Build signed ESP32-S3 image
+        working-directory: sofgnss/esp32s3
+        run: |
+          . /opt/esp/idf/export.sh >/dev/null
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Verify built ESP32-S3 hybrid signatures
+        working-directory: sofgnss
+        run: |
+          . /opt/esp/idf/export.sh >/dev/null
+          python3 -c '
+          data = open("esp32s3/build/sofgnss.bin", "rb").read()
+          assert len(data) > 3360 and (len(data) - 3360) % 4096 == 0
+          open("/tmp/sbv2.bin", "wb").write(data[:-3360])
+          '
+          espsecure.py verify_signature --version 2 --keyfile keys/sofgnss_signing_key.pem /tmp/sbv2.bin
+          rm -f /tmp/sbv2.bin
+          cmake -S test/host -B test/host/build
+          cmake --build test/host/build
+          ./test/host/build/sofgnss_tests
+
+      - name: Remove signing keys
+        if: always()
+        run: rm -rf sofgnss/keys
+
+      - name: Stage ESP32-S3 release artifacts
+        run: |
+          mkdir -p dist
+          cp sofgnss/esp32s3/build/sofgnss.bin                            dist/sofgnss-esp32s3.bin
+          cp sofgnss/esp32s3/build/bootloader/bootloader.bin              dist/sofgnss-esp32s3-bootloader.bin
+          cp sofgnss/esp32s3/build/partition_table/partition-table.bin    dist/sofgnss-esp32s3-partition-table.bin
+          cp sofgnss/esp32s3/build/ota_data_initial.bin                   dist/sofgnss-esp32s3-ota-data-initial.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Bundle & publish release
+    needs: [release-stm32g4, release-esp32s3, sofd-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum *.bin > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sofgnss-firmware-signed
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+          fi

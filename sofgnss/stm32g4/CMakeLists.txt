@@ -2,8 +2,8 @@
 #   cmake -S stm32g4 -B stm32g4/build && cmake --build stm32g4/build
 #   cmake --build stm32g4/build --target dfu       # bootloader and app over USB, board in DFU mode
 #   cmake --build stm32g4/build --target flash     # the same over ST-LINK
-# sofgnss-signed.bin is the OTA image. The signing key is a P-256 PEM
-# (sign.py keygen), set with -DSOFGNSS_STM32_KEY=.
+# sofgnss-signed.bin is the OTA image, hybrid-signed with RSA-3072-PSS + ML-DSA-65
+# (sign.py keygen), set with -DSOFGNSS_STM32_RSA_KEY= and -DSOFGNSS_STM32_MLDSA_KEY=.
 cmake_minimum_required(VERSION 3.16)
 set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/arm-none-eabi.cmake)
 if(NOT CMAKE_BUILD_TYPE)
@@ -22,20 +22,23 @@ FetchContent_Declare(cmsis_device_g4
 FetchContent_Declare(cmsis
     URL https://github.com/ARM-software/CMSIS_5/archive/refs/tags/5.9.0.tar.gz
     URL_HASH SHA256=9ce693dd15c41f02506adda79323c077912b3211303ca0d9b28b8ebe735a7031)
-FetchContent_Declare(micro_ecc
-    URL https://github.com/kmackay/micro-ecc/archive/refs/tags/v1.1.tar.gz
-    URL_HASH SHA256=0e39fba553f6ae1870c3033201d3eaa61a59bf4aa3bdbabed7a26e1bb5b7e890)
 # Sources only: none of them is built through its own CMakeLists.
-foreach(dep tinyusb cmsis_device_g4 cmsis micro_ecc)
+foreach(dep tinyusb cmsis_device_g4 cmsis)
   FetchContent_GetProperties(${dep})
   if(NOT ${dep}_POPULATED)
     FetchContent_Populate(${dep})
   endif()
 endforeach()
 
-set(SOFGNSS_STM32_KEY ${CMAKE_CURRENT_SOURCE_DIR}/../keys/stm32_signing_key.pem CACHE FILEPATH
-    "P-256 key that signs the app")
 set(CORE ${CMAKE_CURRENT_SOURCE_DIR}/../core)
+include(${CORE}/mldsa_fetch.cmake)
+include(${CORE}/bearssl_fetch.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/../tools/mldsa65_host_tool.cmake)
+
+set(SOFGNSS_STM32_RSA_KEY ${CMAKE_CURRENT_SOURCE_DIR}/../keys/sofgnss_signing_key.pem CACHE FILEPATH
+    "RSA-3072 key that signs the STM32 app")
+set(SOFGNSS_STM32_MLDSA_KEY ${CMAKE_CURRENT_SOURCE_DIR}/../keys/sofgnss_mldsa65_key.pem CACHE FILEPATH
+    "ML-DSA-65 seed key that signs the STM32 app")
 set(TUSB ${tinyusb_SOURCE_DIR}/src)
 
 # At every build, not just at configure time.
@@ -86,9 +89,13 @@ add_custom_command(TARGET sofgnss.elf POST_BUILD
 
 # ---- Bootloader ---------------------------------------------------------------
 
-add_custom_command(OUTPUT boot_key.h
-    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/sign.py pubkey ${SOFGNSS_STM32_KEY} boot_key.h
-    DEPENDS ${SOFGNSS_STM32_KEY} ${CMAKE_CURRENT_SOURCE_DIR}/sign.py)
+add_custom_command(OUTPUT boot_rsa_key.h
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/sign.py pubkey ${SOFGNSS_STM32_RSA_KEY} boot_rsa_key.h
+    DEPENDS ${SOFGNSS_STM32_RSA_KEY} ${CMAKE_CURRENT_SOURCE_DIR}/sign.py)
+
+add_custom_command(OUTPUT boot_mldsa_key.h
+    COMMAND ${MLDSA65_TOOL} pubkey ${SOFGNSS_STM32_MLDSA_KEY} boot_mldsa_key.h kMldsaPublicKey
+    DEPENDS ${SOFGNSS_STM32_MLDSA_KEY} ${MLDSA65_TOOL})
 
 add_executable(boot.elf
     boot/main.cpp
@@ -96,17 +103,20 @@ add_executable(boot.elf
     src/usb_descriptors.c
     ${CORE}/src/pvdb.cpp
     ${CORE}/src/ota_receiver.cpp
-    ${micro_ecc_SOURCE_DIR}/uECC.c
+    ${CORE}/src/mldsa65_verify.c
+    ${CORE}/src/rsa3072_pss.c
+    ${BEARSSL_RSA_I31_SOURCES}
     ${USB_SOURCES}
-    ${CMAKE_CURRENT_BINARY_DIR}/boot_key.h
+    ${CMAKE_CURRENT_BINARY_DIR}/boot_rsa_key.h
+    ${CMAKE_CURRENT_BINARY_DIR}/boot_mldsa_key.h
 )
 target_include_directories(boot.elf PRIVATE
     boot
     include
     ${CMAKE_CURRENT_BINARY_DIR}
-    ${micro_ecc_SOURCE_DIR})
-set_source_files_properties(${micro_ecc_SOURCE_DIR}/uECC.c PROPERTIES COMPILE_DEFINITIONS
-    "uECC_SUPPORTS_secp160r1=0;uECC_SUPPORTS_secp192r1=0;uECC_SUPPORTS_secp224r1=0;uECC_SUPPORTS_secp256k1=0;uECC_SUPPORT_COMPRESSED_POINT=0;uECC_OPTIMIZATION_LEVEL=2")
+    ${CORE}/src
+    ${mldsa_native_SOURCE_DIR}/mldsa
+    ${BEARSSL_INCLUDE_DIRS})
 target_link_options(boot.elf PRIVATE
     -T${CMAKE_CURRENT_SOURCE_DIR}/boot/boot.ld -Wl,-Map=boot.map)
 set_target_properties(boot.elf PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/boot/boot.ld)
@@ -131,9 +141,12 @@ endforeach()
 
 # The OTA image, and everything for an empty chip.
 add_custom_command(OUTPUT sofgnss-signed.bin sofgnss-full.bin
-    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/sign.py sign ${SOFGNSS_STM32_KEY} sofgnss.bin sofgnss-signed.bin
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/sign.py sign
+            ${SOFGNSS_STM32_RSA_KEY} ${SOFGNSS_STM32_MLDSA_KEY} ${MLDSA65_TOOL}
+            sofgnss.bin sofgnss-signed.bin
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/sign.py full boot.bin sofgnss-signed.bin sofgnss-full.bin
-    DEPENDS sofgnss.elf boot.elf ${SOFGNSS_STM32_KEY} ${CMAKE_CURRENT_SOURCE_DIR}/sign.py)
+    DEPENDS sofgnss.elf boot.elf ${SOFGNSS_STM32_RSA_KEY} ${SOFGNSS_STM32_MLDSA_KEY}
+            ${MLDSA65_TOOL} ${CMAKE_CURRENT_SOURCE_DIR}/sign.py)
 add_custom_target(images ALL DEPENDS sofgnss-signed.bin sofgnss-full.bin)
 
 # dfu-util fails the status request after :leave because the chip has already
@@ -141,7 +154,8 @@ add_custom_target(images ALL DEPENDS sofgnss-signed.bin sofgnss-full.bin)
 add_custom_target(dfu
     COMMAND sh -c "dfu-util -a 0 -s 0x08000000:leave -D sofgnss-full.bin 2>&1 | tee /dev/stderr | grep -q 'File downloaded successfully'"
     DEPENDS images
-    USES_TERMINAL)
+    USES_TERMINAL
+    VERBATIM)
 
 add_custom_target(flash
     COMMAND openocd -f interface/stlink.cfg -f target/stm32g4x.cfg

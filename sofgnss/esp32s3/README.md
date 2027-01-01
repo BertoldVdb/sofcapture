@@ -104,25 +104,35 @@ The two application slots are 1 MB each (0x100000, at 0x10000 and 0x110000).
 The image is about 390 KB. Wi-Fi and Bluetooth are not used, so the build
 links no binary blobs (`CONFIG_APP_NO_BLOBS`).
 
-## Signing key
+## Signing keys
 
-Application images are signed with RSA-3072 using the Secure Boot V2 scheme,
-but without hardware secure boot. A running board only accepts an update that
-is signed with the same key as the image it runs, and answers `ERR,OTAVERIFY`
-otherwise. The build signs `esp32s3/build/sofgnss.bin` with
-`keys/sofgnss_signing_key.pem` (in `sofgnss/`, next to `esp32s3/`), which is
-not in git. Create it once, keep a backup, and use the same key on every
-machine that builds updates:
+Application images are hybrid-signed with **RSA-3072** (ESP-IDF Secure Boot V2
+scheme, without hardware secure boot) **and** a **FIPS 204 ML-DSA-65** trailer
+(`SPQ1`) appended after the 4 KB Secure Boot V2 signature sector. A running
+board only accepts an OTA update if **both** signatures verify against the
+embedded keys, and answers `ERR,OTAVERIFY` otherwise. (Existing boards running
+pre-PQ firmware ignore the trailing ML-DSA-65 bytes and can upgrade over normal
+OTA as long as the RSA-3072 key is unchanged.)
+
+By default the build uses `keys/sofgnss_signing_key.pem` (RSA-3072) and
+`keys/sofgnss_mldsa65_key.pem` (ML-DSA-65 seed) in `sofgnss/` (not in git,
+shared with the STM32G4 port). Create them once, keep a backup, and use the
+same keys on every machine that builds updates:
 
 ```sh
-mkdir -p keys && espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/sofgnss_signing_key.pem
+mkdir -p keys
+espsecure.py generate_signing_key --version 2 --scheme rsa3072 keys/sofgnss_signing_key.pem
+esp32s3/sign_pq.py keygen keys/sofgnss_mldsa65_key.pem
 ```
 
-With a new or lost key, each board needs the ROM bootloader flash above once.
-The bootloader itself doesn't check signatures, because the S3 can't do that
-without hardware secure boot. A serial flash can therefore always install any
-image. The signature protects the CDC update path, not against someone with
-physical access.
+With new or lost keys, each board needs the ROM bootloader flash above once.
+The custom 2nd-stage bootloader (`bootloader_components/main`) also verifies
+the app's RSA-3072 signature at every boot using the ESP32-S3 ROM verifier and
+an embedded 32-byte public key digest (no eFuses burned), falling back to the
+other OTA slot if the selected slot fails verification. Because hardware secure
+boot is off, a serial flash through the ROM bootloader can still overwrite the
+bootloader itself; the signatures protect the CDC update path and catch
+unsigned/corrupted app slots, not against someone with physical access.
 
 ## SDR calibration output
 

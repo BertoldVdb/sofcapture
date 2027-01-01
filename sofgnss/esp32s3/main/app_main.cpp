@@ -648,7 +648,7 @@ extern "C" void app_main() {
   xTaskCreatePinnedToCore(timing_task, "timing", 4096, nullptr, 6, nullptr, 0);
   xTaskCreatePinnedToCore(gps_rx_task, "gps_rx", 4096, nullptr, 4, nullptr, 0);
   xTaskCreatePinnedToCore(usb_tx_task, "usb_tx", 4096, nullptr, 3, nullptr, 0);
-  xTaskCreatePinnedToCore(host_to_gps_task, "h2g", 6144, nullptr, 3, &s_h2g_task, 0);
+  xTaskCreatePinnedToCore(host_to_gps_task, "h2g", 8192, nullptr, 3, &s_h2g_task, 0);
 #if CONFIG_SOFGNSS_CAL
   // Top priority on core 0 for a steady PPS-to-burst delay.
   xTaskCreatePinnedToCore(cal_task, "cal", 4096, nullptr, 8, &s_cal_task, 0);

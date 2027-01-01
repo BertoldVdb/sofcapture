@@ -3,15 +3,17 @@
 // Same USB identity and $PVDB protocol as the app.
 #include <cstring>
 
-#include "boot_key.h"
+#include "boot_mldsa_key.h"
+#include "boot_rsa_key.h"
 #include "image.h"
 #include "sha256.h"
 #include "sofgnss/hal.h"
+#include "sofgnss/mldsa65.h"
 #include "sofgnss/ota_receiver.h"
 #include "sofgnss/pvdb.h"
+#include "sofgnss/rsa3072_pss.h"
 #include "stm32g4xx.h"
 #include "tusb.h"
-#include "uECC.h"
 
 using namespace sofgnss;
 
@@ -100,11 +102,21 @@ enum class State { Empty, Invalid, Valid };
 
 const boot::Header& installed() { return *reinterpret_cast<const boot::Header*>(boot::kInfoAddr); }
 
-// h may be in RAM, the app is read from flash.
+void sha256_once(const uint8_t* data, size_t len, uint8_t out[32]) {
+  sha256_ctx c;
+  sha256_init(&c);
+  sha256_update(&c, data, len);
+  sha256_final(&c, out);
+}
+
+// h may be in RAM, the app and signature block are read from flash.
 State check(const boot::Header& h) {
   if (h.magic == 0xFFFFFFFF) return State::Empty;
+  const uint32_t max_app_space = flash_end() - boot::kAppAddr;
   if (h.magic != boot::kMagic || h.app_addr != boot::kAppAddr || h.app_len < 256 ||
-      h.app_len > flash_end() - boot::kAppAddr || h.desc_off > h.app_len - 256) {
+      h.sig_len != sizeof(boot::SigBlock) || h.sig_off < h.app_len || (h.sig_off & 7u) != 0 ||
+      sizeof(boot::SigBlock) > max_app_space || h.sig_off > max_app_space - sizeof(boot::SigBlock) ||
+      h.desc_off > h.app_len - 256) {
     return State::Invalid;
   }
   const uint32_t* vec = reinterpret_cast<const uint32_t*>(boot::kAppAddr);
@@ -122,12 +134,20 @@ State check(const boot::Header& h) {
   uint8_t digest[32];
   sha256_final(&c, digest);
   if (memcmp(digest, h.app_sha256, 32) != 0) return State::Invalid;
-  sha256_init(&c);
-  sha256_update(&c, &h, offsetof(boot::Header, sig));
-  sha256_final(&c, digest);
-  bool ok = uECC_verify(kPublicKey, digest, sizeof digest, h.sig, uECC_secp256r1());
+
+  sha256_once(reinterpret_cast<const uint8_t*>(&h), sizeof h, digest);
+  const auto* sb = reinterpret_cast<const boot::SigBlock*>(boot::kAppAddr + h.sig_off);
+  bool rsa_ok = sofgnss_rsa3072_pss_verify(sb->rsa_sig, digest, kRsaModulus, kRsaExponent,
+                                           sizeof kRsaExponent, sha256_once);
   feed();
-  return ok ? State::Valid : State::Invalid;
+  if (!rsa_ok) return State::Invalid;
+
+  bool pq_ok = sofgnss_mldsa65_verify(
+      sb->mldsa_sig, reinterpret_cast<const uint8_t*>(&h), sizeof h,
+      reinterpret_cast<const uint8_t*>(SOFGNSS_MLDSA_CTX_STM32),
+      sizeof(SOFGNSS_MLDSA_CTX_STM32) - 1, kMldsaPublicKey);
+  feed();
+  return pq_ok ? State::Valid : State::Invalid;
 }
 
 State s_state;
@@ -292,7 +312,10 @@ namespace sofgnss::hal {
 uint64_t uptime_us() { return uint64_t{s_ms} * 1000; }
 
 bool ota_begin(uint32_t size) {
-  if (size <= sizeof(boot::Header) || size - sizeof(boot::Header) > flash_end() - boot::kAppAddr) return false;
+  if (size <= sizeof(boot::Header) + sizeof(boot::SigBlock) ||
+      size - sizeof(boot::Header) > flash_end() - boot::kAppAddr) {
+    return false;
+  }
   s_state = State::Empty;
   if (!flash_unlock()) return false;
   uint32_t end = boot::kAppAddr + size - sizeof(boot::Header);
@@ -332,7 +355,10 @@ bool ota_end(const uint8_t expected_sha256[32]) {
   uint8_t digest[32];
   sha256_final(&s_up.sha, digest);
   ok = ok && memcmp(digest, expected_sha256, 32) == 0;
-  ok = ok && s_up.header.app_len == s_up.got - sizeof(boot::Header) && check(s_up.header) == State::Valid;
+  ok = ok && s_up.got >= sizeof(boot::Header) + sizeof(boot::SigBlock) &&
+       s_up.header.sig_len == sizeof(boot::SigBlock) &&
+       s_up.header.sig_off == s_up.got - sizeof(boot::Header) - sizeof(boot::SigBlock) &&
+       check(s_up.header) == State::Valid;
   const uint8_t* h = reinterpret_cast<const uint8_t*>(&s_up.header);
   for (uint32_t off = 0; ok && off < sizeof(boot::Header); off += 8) ok = program(boot::kInfoAddr + off, h + off);
   flash_lock();

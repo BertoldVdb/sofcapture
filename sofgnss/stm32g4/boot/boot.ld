@@ -1,15 +1,15 @@
-/* Bootloader: the first 24 KB of flash, RAM only in CCM SRAM so the app's
+/* Bootloader: the first 40 KB of flash, RAM only in CCM SRAM so the app's
    .noinit (panic flag) survives. */
 ENTRY(Reset_Handler)
 
 MEMORY
 {
-  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 24K
+  FLASH (rx)  : ORIGIN = 0x08000000, LENGTH = 40K
   RAM   (rwx) : ORIGIN = 0x20018000, LENGTH = 32K
 }
 
 _estack = ORIGIN(RAM) + LENGTH(RAM);
-_min_stack = 0x1000;
+_min_stack = 0x4000;
 
 SECTIONS
 {

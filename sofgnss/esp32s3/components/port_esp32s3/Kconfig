@@ -76,4 +76,11 @@ menu "sofgnss board (ESP32-S3)"
         hex "USB product ID"
         default 0x4288
 
+    config SOFGNSS_PQ_SIGNING_KEY
+        string "ML-DSA-65 OTA signing key path (relative to project dir)"
+        default "../keys/sofgnss_mldsa65_key.pem"
+        help
+            FIPS 204 ML-DSA-65 seed PEM used together with ESP-IDF's RSA-3072
+            signing key for hybrid OTA verification.
+
 endmenu

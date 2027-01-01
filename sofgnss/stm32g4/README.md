@@ -61,7 +61,7 @@ dfu-util or OpenOCD for the first flash. Create the signing key first (see
 [Signing key](#signing-key)), then:
 
 ```sh
-cmake -S stm32g4 -B stm32g4/build          # fetches TinyUSB, CMSIS and micro-ecc
+cmake -S stm32g4 -B stm32g4/build          # fetches TinyUSB, CMSIS, BearSSL and mldsa-native
 cmake --build stm32g4/build                # bootloader, app and the images below
 cmake --build stm32g4/build --target dfu   # everything over USB (dfu-util)
 cmake --build stm32g4/build --target flash # or over ST-LINK (OpenOCD)
@@ -90,8 +90,9 @@ it fails unless the board comes back running the new image.
 
 ## Bootloader
 
-Flash layout: the bootloader in the first 24 KB, the image header in the next
-4 KB, the app from 0x08007000. The bootloader uses only CCM SRAM, so the app's
+Flash layout: the bootloader in the first 40 KB, the image header in the next
+4 KB, the app (followed by its RSA-3072 + ML-DSA-65 signature block) from
+0x0800B000. The bootloader uses only CCM SRAM, so the app's
 panic flag survives, and it leaves the reset flags for the app to read.
 
 The bootloader never starts the app by itself, because the board is of no use
@@ -102,28 +103,31 @@ state: `valid`, `invalid` or `empty`. The host then sends `START`, or `OTA`
 with a new image followed by `START`. A running app is sent `BOOT` first.
 sofd and `tools/ota.py` do all of this.
 
-`START` checks the app's SHA-256 and signature every time (about 1 s), then
-puts USB, clocks and interrupts back to reset state and jumps to the app. An
-update erases the header first, writes the app, checks it and writes the
-header last, so an interrupted or bad update leaves the state `empty`, and the
-bootloader stays reachable for the next try.
+`START` checks the app's SHA-256 and both RSA-3072-PSS and ML-DSA-65 signatures
+every time, then puts USB, clocks and interrupts back to reset state and jumps
+to the app. An update erases the header first, writes the app and signature
+block, checks them and writes the header last, so an interrupted or bad update
+leaves the state `empty`, and the bootloader stays reachable for the next try.
 
 The watchdog starts at the bootloader's first instruction, and the bootloader
 also restarts after 60 s without host data, in case USB came up wrong. The
 bootloader itself is only written over DFU or SWD.
 
-## Signing key
+## Signing keys
 
-Images are signed with ECDSA P-256 (micro-ecc). The key is
-`keys/stm32_signing_key.pem` (in `sofgnss/`), not in git. Create it once, keep
-a backup, and use the same key on every machine that builds updates:
+Images are hybrid-signed with **RSA-3072 RSASSA-PSS** (BearSSL `i31`) and
+**FIPS 204 ML-DSA-65** (`mldsa-native`); both signatures must verify. By default
+the build shares the keys in `keys/` (in `sofgnss/`, not in git) with the
+ESP32-S3 port (`keys/sofgnss_signing_key.pem` for RSA-3072 and
+`keys/sofgnss_mldsa65_key.pem` for ML-DSA-65). Create them once, keep a backup,
+and use the same keys on every machine that builds updates:
 
 ```sh
-mkdir -p keys && stm32g4/sign.py keygen keys/stm32_signing_key.pem
+mkdir -p keys && stm32g4/sign.py keygen keys/sofgnss_signing_key.pem keys/sofgnss_mldsa65_key.pem
 ```
 
-The bootloader build embeds its public key, so boards only take images signed
-with the key of the bootloader they run. With a new or lost key, each board
+The bootloader build embeds both public keys, so boards only take images signed
+with the keys of the bootloader they run. With new or lost keys, each board
 needs a DFU or SWD flash once.
 
 ## SDR calibration output

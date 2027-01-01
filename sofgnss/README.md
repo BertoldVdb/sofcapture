@@ -29,7 +29,7 @@ how to set up the whole system.
 | Counter | 144 MHz (6.9 ns) | 80 MHz (12.5 ns) |
 | SOF stamp noise | 2.0 ticks (14 ns) rms | 3.7 ticks (46 ns) rms, under 1 % of stamps up to 12 ticks (150 ns) late |
 | `sof_delay_ns` in sofd | 1300 ns built in, measured | 0, calibrate it yourself |
-| Update signature | ECDSA P-256, checked by a resident bootloader at every start | RSA-3072, checked by the running app. A serial flash through the ROM bootloader takes any image. |
+| Update signature | Hybrid RSA-3072-PSS + ML-DSA-65, checked by a resident bootloader at every start | Hybrid RSA-3072 + ML-DSA-65 checked on OTA by the running app, plus RSA-3072 checked at every boot by the 2nd-stage bootloader (without eFuses; serial ROM flash can still reflash the bootloader). |
 | First flash | USB DFU (BOOT0) or ST-LINK | USB ROM bootloader (BOOT button) |
 | Toolchain | arm-none-eabi-gcc, CMake, Python 3 with `cryptography` | ESP-IDF 5.5 |
 | SDR calibration output | 72 Mchip/s, no `SQ40` | 40 Mchip/s, all modes |

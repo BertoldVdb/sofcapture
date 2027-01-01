@@ -27,19 +27,27 @@ import serial
 
 APP_DESC_OFFSET = 32  # esp_image_header_t + first esp_image_segment_header_t
 APP_DESC_MAGIC = 0xABCD5432
-STM32_MAGIC = b"SGFW"
-STM32_HEADER = 128
+STM32_MAGIC_V1 = b"SGFW"
+STM32_HEADER_V1 = 128
+STM32_MAGIC_V2 = b"SGF2"
+STM32_HEADER_V2 = 64
 BOOTLOADER = "stm32g4-boot"
 BY_ID = "/dev/serial/by-id"
 BY_ID_PATTERN = "usb-BertoldVdb_GNSS_SOF_PPS_Bridge_*"
 CMSPAR = getattr(termios, "CMSPAR", 0o10000000000)
 
 
+def is_stm32_image(image):
+    return image.startswith(STM32_MAGIC_V2) or image.startswith(STM32_MAGIC_V1)
+
+
 def image_descriptor(image):
     """(version, project, elf_sha256_hex) from the image's esp_app_desc_t."""
     off = APP_DESC_OFFSET
-    if image.startswith(STM32_MAGIC):
-        off = STM32_HEADER + struct.unpack_from("<I", image, 12)[0]
+    if image.startswith(STM32_MAGIC_V2):
+        off = STM32_HEADER_V2 + struct.unpack_from("<I", image, 12)[0]
+    elif image.startswith(STM32_MAGIC_V1):
+        off = STM32_HEADER_V1 + struct.unpack_from("<I", image, 12)[0]
     d = image[off:off + 256]
     magic, = struct.unpack_from("<I", d, 0) if len(d) == 256 else (0,)
     if magic != APP_DESC_MAGIC:
@@ -221,7 +229,7 @@ def main():
     print(f"{args.image}: {project} {version}, {len(image)} bytes, elf sha256 {elf_sha[:16]}...")
     print(f"device: {stable}")
 
-    stm32 = image.startswith(STM32_MAGIC)
+    stm32 = is_stm32_image(image)
     p = open_port(port_name)
     p.write(sentence("PVDB,SOFPPS,VER"))
     ver = last_ver(p)

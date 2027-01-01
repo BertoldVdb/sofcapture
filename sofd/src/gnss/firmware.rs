@@ -1,5 +1,6 @@
 //! sofgnss firmware image for OTA updates: an ESP-IDF app `.bin`, or a signed STM32
-//! image (sofgnss/stm32g4/sign.py: a 128-byte header, then the app).
+//! image (sofgnss/stm32g4/sign.py: a 64-byte SGF2 header + app + signature trailer,
+//! or legacy 128-byte SGFW header + app).
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -9,8 +10,10 @@ use std::time::SystemTime;
 /// After esp_image_header_t and the first segment header.
 const APP_DESC_OFFSET: usize = 32;
 const APP_DESC_MAGIC: u32 = 0xABCD_5432;
-const STM32_MAGIC: &[u8] = b"SGFW";
-const STM32_HEADER: usize = 128;
+const STM32_MAGIC_V1: &[u8] = b"SGFW";
+const STM32_HEADER_V1: usize = 128;
+const STM32_MAGIC_V2: &[u8] = b"SGF2";
+const STM32_HEADER_V2: usize = 64;
 const PROJECT: &str = "sofgnss";
 
 #[derive(Debug)]
@@ -43,12 +46,18 @@ impl Image {
     }
 
     pub fn parse(data: Vec<u8>, mtime: Option<SystemTime>) -> Result<Self> {
-        let stm32 = data.starts_with(STM32_MAGIC);
-        let off = if stm32 {
-            let Some(h) = data.get(..STM32_HEADER) else { bail!("too short for a signed STM32 image") };
-            STM32_HEADER + u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize
+        let (stm32, off) = if data.starts_with(STM32_MAGIC_V2) {
+            let Some(h) = data.get(..STM32_HEADER_V2) else {
+                bail!("too short for a signed STM32 image")
+            };
+            (true, STM32_HEADER_V2 + u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize)
+        } else if data.starts_with(STM32_MAGIC_V1) {
+            let Some(h) = data.get(..STM32_HEADER_V1) else {
+                bail!("too short for a signed STM32 image")
+            };
+            (true, STM32_HEADER_V1 + u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize)
         } else {
-            APP_DESC_OFFSET
+            (false, APP_DESC_OFFSET)
         };
         let Some(d) = data.get(off..off + 256) else { bail!("too short for a sofgnss image") };
         if u32::from_le_bytes(d[..4].try_into().unwrap()) != APP_DESC_MAGIC {
@@ -97,16 +106,18 @@ mod tests {
 
     #[test]
     fn stm32_image() {
-        let mut d = vec![0u8; STM32_HEADER];
-        d[..4].copy_from_slice(STM32_MAGIC);
-        d[12..16].copy_from_slice(&0x1d8u32.to_le_bytes());
-        let mut app = test_image("v3", 0xef, 1000).data;
-        app.splice(..0, vec![0u8; 0x1d8 - APP_DESC_OFFSET]);
-        d.extend(app);
-        let i = Image::parse(d, None).unwrap();
-        assert!(i.stm32);
-        assert_eq!(i.version, "v3");
-        assert!(i.elf_sha256.starts_with("efef"));
+        for (magic, hdr_len) in [(STM32_MAGIC_V1, STM32_HEADER_V1), (STM32_MAGIC_V2, STM32_HEADER_V2)] {
+            let mut d = vec![0u8; hdr_len];
+            d[..4].copy_from_slice(magic);
+            d[12..16].copy_from_slice(&0x1d8u32.to_le_bytes());
+            let mut app = test_image("v3", 0xef, 1000).data;
+            app.splice(..0, vec![0u8; 0x1d8 - APP_DESC_OFFSET]);
+            d.extend(app);
+            let i = Image::parse(d, None).unwrap();
+            assert!(i.stm32);
+            assert_eq!(i.version, "v3");
+            assert!(i.elf_sha256.starts_with("efef"));
+        }
         assert!(!test_image("v3", 0xef, 1000).stm32);
     }
 
