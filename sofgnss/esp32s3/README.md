@@ -97,8 +97,11 @@ idf.py build && ../tools/ota.py         # in esp32s3/, ~10 s including the resta
 ## First flash or bricked board
 
 This needs the ROM bootloader once. Hold **BOOT** while pressing **RESET**,
-then run `idf.py -p /dev/ttyACM0 flash`. The ROM latches download mode, so
-press **RESET** again after flashing to start the app.
+then run `idf.py -p /dev/ttyACM0 flash` (or flash the single merged image
+`esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 build/sofgnss-full.bin`,
+which bundles the bootloader, partition table, OTA data, and hybrid-signed app).
+The ROM latches download mode, so press **RESET** again after flashing to start
+the app.
 
 The two application slots are 1 MB each (0x100000, at 0x10000 and 0x110000).
 The image is about 390 KB. Wi-Fi and Bluetooth are not used, so the build

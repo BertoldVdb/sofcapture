@@ -30,4 +30,22 @@ if(CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES)
     if(TARGET app)
         add_dependencies(app gen_pq_signed_binary)
     endif()
+    if(TARGET merge-bin)
+        add_dependencies(merge-bin gen_pq_signed_binary)
+    endif()
+
+    set(full_bin "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}-full.bin")
+    add_custom_command(
+        OUTPUT "${full_bin}"
+        COMMAND ${ESPTOOLPY} merge_bin -o "${full_bin}" "@${CMAKE_BINARY_DIR}/flash_args"
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        DEPENDS "${pq_timestamp}"
+                "${CMAKE_BINARY_DIR}/bootloader/bootloader.bin"
+                "${CMAKE_BINARY_DIR}/partition_table/partition-table.bin"
+                "${CMAKE_BINARY_DIR}/ota_data_initial.bin"
+        VERBATIM
+        COMMENT "Merging full flash image ${CMAKE_PROJECT_NAME}-full.bin (offset 0x0)"
+    )
+    add_custom_target(gen_full_binary ALL DEPENDS "${full_bin}")
+    add_dependencies(gen_full_binary gen_pq_signed_binary bootloader partition-table blank_ota_data)
 endif()

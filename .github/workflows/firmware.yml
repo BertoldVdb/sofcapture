@@ -110,6 +110,11 @@ jobs:
           '
           espsecure.py verify_signature --version 2 --keyfile keys/sofgnss_signing_key.pem /tmp/sbv2.bin
           rm -f /tmp/sbv2.bin
+          python3 -c '
+          full = open("esp32s3/build/sofgnss-full.bin", "rb").read()
+          app = open("esp32s3/build/sofgnss.bin", "rb").read()
+          assert full[0x10000:0x10000 + len(app)] == app
+          '
           cmake -S test/host -B test/host/build
           cmake --build test/host/build
           ./test/host/build/sofgnss_tests
@@ -232,6 +237,11 @@ jobs:
           '
           espsecure.py verify_signature --version 2 --keyfile keys/sofgnss_signing_key.pem /tmp/sbv2.bin
           rm -f /tmp/sbv2.bin
+          python3 -c '
+          full = open("esp32s3/build/sofgnss-full.bin", "rb").read()
+          app = open("esp32s3/build/sofgnss.bin", "rb").read()
+          assert full[0x10000:0x10000 + len(app)] == app
+          '
           cmake -S test/host -B test/host/build
           cmake --build test/host/build
           ./test/host/build/sofgnss_tests
@@ -244,6 +254,7 @@ jobs:
         run: |
           mkdir -p dist
           cp sofgnss/esp32s3/build/sofgnss.bin                            dist/sofgnss-esp32s3.bin
+          cp sofgnss/esp32s3/build/sofgnss-full.bin                       dist/sofgnss-esp32s3-full.bin
           cp sofgnss/esp32s3/build/bootloader/bootloader.bin              dist/sofgnss-esp32s3-bootloader.bin
           cp sofgnss/esp32s3/build/partition_table/partition-table.bin    dist/sofgnss-esp32s3-partition-table.bin
           cp sofgnss/esp32s3/build/ota_data_initial.bin                   dist/sofgnss-esp32s3-ota-data-initial.bin
