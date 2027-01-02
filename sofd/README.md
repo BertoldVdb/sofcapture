@@ -122,7 +122,10 @@ chrony. Every section is optional, and `sofd.example.hujson` shows them all.
       "div": null,                // board SOF tag divider (board default)
       "sof_delay_ns": null,       // bus frame start to the board's capture (0, 1300 on STM32)
       "chrony": "/run/chrony.sofgnss.sock",   // SOCK refclock; "{serial}" is substituted
-      "firmware": "/var/lib/sofd/sofgnss.bin",// image the boards should run
+      "firmware": {               // images the boards should run, per platform
+        "stm32": "/var/lib/sofd/sofgnss-stm32g4-signed.bin",
+        "esp32": "/var/lib/sofd/sofgnss-esp32s3.bin",
+      },
     },
     "boards": { "003000343645501720393657": { "chrony": null } },   // null switches chrony or firmware off
     "external": { "myapp": { "chrony": "/run/chrony.myapp.sock", "sof_delay_ns": 0 } },
@@ -181,7 +184,7 @@ Board options:
 | `sof_delay_ns` | 0, 1300 on STM32 boards | The board's fixed delay from the start of the bus frame to its capture (within ±1 s). It is subtracted from every tag's GNSS time, so a positive value moves `model_gnss` and chrony earlier. The STM32 port captures a little into the SOF packet: 1.12 µs behind a Raspberry Pi 4's hub and 1.44 to 1.52 µs directly on a root port (DWC2, BCM2711 xHCI), measured against the GPS PPS polled on a GPIO. Its default puts either within about 0.2 µs. The value in use is in the board's status. |
 | `serial_delay_ns` | none | Not for boards. Gives receivers and USB modules without pulses a rough time from when their output arrives ([below](#serial-timing)): the delay from a navigation epoch to its output, 0 to 1 s. In `defaults` it is for all of them, and `null` in `receivers` turns it off for one. Receivers with pulses ignore the default. |
 | `chrony` | none | Path of a chrony SOCK refclock socket. `{serial}` is replaced by the board's serial. `null` in `boards` turns it off for one board. |
-| `firmware` | none | The sofgnss image the board should run: `sofgnss/stm32g4/build/sofgnss-signed.bin` for STM32 boards, `sofgnss/esp32s3/build/sofgnss.bin` for ESP32-S3 boards. Boards running another image are updated, boards of the other kind are left alone. `null` in `boards` turns updates off for one board. |
+| `firmware` | none | Object with optional `stm32` and `esp32` image paths (`sofgnss-stm32g4-signed.bin` / `sofgnss-esp32s3.bin`). Each board is updated to the image for its platform; an omitted or `null` key leaves that platform alone, and `"firmware": null` in `boards` turns updates off for one board. |
 
 A controller sampled for a board runs at `sampler.default_rate_hz` (50). That
 is also the rate of the samples sent to chrony, and of MQTT requests that do

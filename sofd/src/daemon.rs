@@ -186,6 +186,8 @@ struct Slot {
     state: String,
     /// ELF SHA-256 reported by the board.
     running_elf: Option<String>,
+    /// Whether the board's VER platform starts with "stm32".
+    platform_stm32: Option<bool>,
     status: Value,
     chrony_busy: bool,
     /// Already warned that its firmware is left alone.
@@ -877,9 +879,20 @@ impl Daemon {
     fn on_status(&mut self, serial: &str, ev: &Value) {
         let state = ev["state"].as_str().unwrap_or("").to_string();
         let elf = ev["firmware"]["elf_sha256"].as_str().map(str::to_string);
-        let image = self.slots.get(serial).and_then(|s| s.cfg.firmware.clone()).and_then(|p| self.image(&p));
+        let platform = ev["firmware"]["platform"].as_str().map(str::to_string);
+        let stm32 = {
+            let slot = self.slots.get_mut(serial).unwrap();
+            if let Some(p) = &platform {
+                slot.platform_stm32 = Some(p.starts_with("stm32"));
+            }
+            slot.running_elf = elf.clone().or(slot.running_elf.take());
+            slot.platform_stm32
+        };
+        let path = stm32.and_then(|is_stm32| {
+            self.slots.get(serial).and_then(|s| s.cfg.firmware.for_board(is_stm32).map(Path::to_path_buf))
+        });
+        let image = path.and_then(|p| self.image(&p));
         let slot = self.slots.get_mut(serial).unwrap();
-        slot.running_elf = elf.clone().or(slot.running_elf.take());
         let Some(img) = image else { return };
         if state == "updating" && slot.state != "updating" {
             let t = self.update_tries.entry(serial.into()).or_insert((img.elf_sha256.clone(), 0));
@@ -888,7 +901,7 @@ impl Daemon {
             }
             t.1 += 1;
         }
-        let in_app = ev["firmware"]["platform"].as_str() != Some(session::BOOTLOADER);
+        let in_app = platform.as_deref() != Some(session::BOOTLOADER);
         if in_app && elf.as_deref() == Some(img.elf_sha256.as_str()) && self.update_tries.remove(serial).is_some() {
             info!("{serial}: now runs firmware {}", img.version);
             self.board_event(serial, json!({"event": "firmware_updated", "version": img.version}));
@@ -1184,6 +1197,7 @@ impl Daemon {
                 cfg: self.gnss.board(&serial),
                 state: String::new(),
                 running_elf: None,
+                platform_stm32: None,
                 status: Value::Null,
                 chrony_busy: false,
                 update_given_up: false,
@@ -1248,6 +1262,7 @@ impl Daemon {
             cfg: b.clone(),
             state: String::new(),
             running_elf: None,
+            platform_stm32: None,
             status: Value::Null,
             chrony_busy: false,
             update_given_up: false,
@@ -1279,18 +1294,23 @@ impl Daemon {
     fn open_board(&mut self, info: BoardInfo) {
         let serial = info.serial.clone();
         let b = self.gnss.board(&serial);
-        let mut firmware = b.firmware.as_deref().and_then(|p| self.image(p));
-        if let Some(img) = &firmware {
-            let tries = self.update_tries.get(&serial).filter(|t| t.0 == img.elf_sha256).map_or(0, |t| t.1);
+        let load = |this: &mut Self, p: Option<&Path>| -> Option<Arc<Image>> {
+            let img = this.image(p?)?;
+            let tries = this.update_tries.get(&serial).filter(|t| t.0 == img.elf_sha256).map_or(0, |t| t.1);
             if tries >= MAX_UPDATE_TRIES {
-                let slot = self.slots.get_mut(&serial).unwrap();
+                let slot = this.slots.get_mut(&serial).unwrap();
                 if !std::mem::replace(&mut slot.update_given_up, true) {
                     warn!("{serial}: {tries} updates to firmware {} failed; leaving its firmware alone", img.version);
-                    self.board_event(&serial, json!({"event": "firmware_failed", "version": img.version, "tries": tries}));
+                    this.board_event(&serial, json!({"event": "firmware_failed", "version": img.version, "tries": tries}));
                 }
-                firmware = None;
+                return None;
             }
-        }
+            Some(img)
+        };
+        let firmware = session::FirmwareSet {
+            stm32: load(self, b.firmware.stm32.as_deref()),
+            esp32: load(self, b.firmware.esp32.as_deref()),
+        };
         let cfg = session::Config { firmware, ..session_config(&b) };
         let result = device::spawn(info.clone(), cfg, &self.hub, &self.tx);
         let slot = self.slots.get_mut(&serial).unwrap();
@@ -1544,14 +1564,20 @@ impl Daemon {
         for p in changed {
             self.images.remove(&p);
             // A new image gets fresh tries and a fresh warning.
-            for s in self.slots.values_mut().filter(|s| s.cfg.firmware.as_deref() == Some(p.as_path())) {
+            for s in self.slots.values_mut().filter(|s| s.cfg.firmware.contains(&p)) {
                 s.update_given_up = false;
             }
             let Some(img) = self.image(&p) else { continue };
             let restart: Vec<String> = self
                 .slots
                 .iter()
-                .filter(|(_, s)| s.board.is_some() && s.cfg.firmware.as_deref() == Some(p.as_path()))
+                .filter(|(_, s)| {
+                    s.board.is_some()
+                        && match s.platform_stm32 {
+                            Some(is_stm32) => s.cfg.firmware.for_board(is_stm32) == Some(p.as_path()),
+                            None => s.cfg.firmware.contains(&p),
+                        }
+                })
                 .filter(|(_, s)| s.running_elf.as_deref().is_some_and(|e| e != img.elf_sha256))
                 .map(|(serial, _)| serial.clone())
                 .collect();
@@ -1778,6 +1804,6 @@ fn session_config(b: &config::Board) -> session::Config {
         fix: b.fix,
         div: b.div,
         sof_delay_ns: b.sof_delay_ns.map(|d| d as Ns),
-        firmware: None,
+        firmware: session::FirmwareSet::default(),
     }
 }

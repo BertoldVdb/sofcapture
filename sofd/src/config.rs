@@ -227,6 +227,37 @@ impl Attach {
     }
 }
 
+/// Per-platform firmware image paths in config; `null` on a key clears a default.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FirmwareOptions {
+    #[serde(deserialize_with = "nullable")]
+    pub stm32: Option<Option<PathBuf>>,
+    #[serde(deserialize_with = "nullable")]
+    pub esp32: Option<Option<PathBuf>>,
+}
+
+/// Resolved firmware image paths per board platform.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Firmware {
+    pub stm32: Option<PathBuf>,
+    pub esp32: Option<PathBuf>,
+}
+
+impl Firmware {
+    pub fn for_board(&self, stm32: bool) -> Option<&Path> {
+        if stm32 {
+            self.stm32.as_deref()
+        } else {
+            self.esp32.as_deref()
+        }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.stm32.as_deref() == Some(path) || self.esp32.as_deref() == Some(path)
+    }
+}
+
 /// Unset fields fall back to `defaults`, then built-ins; `null` clears `chrony`, `firmware`
 /// and `serial_delay_ns`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -251,7 +282,7 @@ pub struct BoardOptions {
     #[serde(deserialize_with = "nullable")]
     pub chrony: Option<Option<String>>,
     #[serde(deserialize_with = "nullable")]
-    pub firmware: Option<Option<PathBuf>>,
+    pub firmware: Option<Option<FirmwareOptions>>,
     /// Receivers without pulses: date each epoch by the arrival of the receiver's output,
     /// this much after the epoch.
     #[serde(deserialize_with = "nullable")]
@@ -467,7 +498,7 @@ pub struct Board {
     pub sof_delay_ns: Option<i64>,
     /// chrony SOCK refclock path, `{serial}` substituted.
     pub chrony: Option<PathBuf>,
-    pub firmware: Option<PathBuf>,
+    pub firmware: Firmware,
     /// Receivers only: serial timing.
     pub serial_delay_ns: Option<i64>,
 }
@@ -499,7 +530,7 @@ impl Gnss {
         let r = self.receivers.get(name);
         let b = self.merge(name, r.map(Receiver::options).unwrap_or_default());
         let explicit_pulses = r.is_some_and(Receiver::has_pulses);
-        Board { div: None, sof_delay_ns: None, firmware: None, serial_delay_ns: b.serial_delay_ns.filter(|_| !explicit_pulses), ..b }
+        Board { div: None, sof_delay_ns: None, firmware: Firmware::default(), serial_delay_ns: b.serial_delay_ns.filter(|_| !explicit_pulses), ..b }
     }
 
     fn merge(&self, serial: &str, b: BoardOptions) -> Board {
@@ -524,6 +555,20 @@ impl Gnss {
                 }
             }
         }
+        let firmware = match b.firmware {
+            Some(None) => Firmware::default(),
+            Some(Some(bf)) => {
+                let df = d.firmware.as_ref().and_then(Option::as_ref);
+                Firmware {
+                    stm32: bf.stm32.or_else(|| df.and_then(|f| f.stm32.clone())).flatten(),
+                    esp32: bf.esp32.or_else(|| df.and_then(|f| f.esp32.clone())).flatten(),
+                }
+            }
+            None => match d.firmware.as_ref().and_then(Option::as_ref) {
+                Some(df) => Firmware { stm32: df.stm32.clone().flatten(), esp32: df.esp32.clone().flatten() },
+                None => Firmware::default(),
+            },
+        };
         Board {
             baud: b.baud.or(d.baud).unwrap_or(38_400),
             initial_baud: b.initial_baud.or(d.initial_baud).unwrap_or(9600),
@@ -538,7 +583,7 @@ impl Gnss {
             div: b.div.or(d.div),
             sof_delay_ns: b.sof_delay_ns.or(d.sof_delay_ns),
             chrony: b.chrony.or(d.chrony.clone()).flatten().map(|p| PathBuf::from(p.replace("{serial}", serial))),
-            firmware: b.firmware.or(d.firmware.clone()).flatten(),
+            firmware,
             serial_delay_ns: b.serial_delay_ns.or(d.serial_delay_ns).flatten(),
         }
     }
@@ -757,8 +802,16 @@ mod tests {
             r#"{
               "gnss": {
                 "attach": ["A1"],
-                "defaults": { "chrony": "/run/chrony.{serial}.sock", "initial_baud": 115200, "firmware": "/fw.bin" },
-                "boards": { "A1": { "baud": 115200, "chrony": null }, "B2": { "firmware": null } },
+                "defaults": {
+                  "chrony": "/run/chrony.{serial}.sock",
+                  "initial_baud": 115200,
+                  "firmware": { "stm32": "/stm32.bin", "esp32": "/esp32.bin" }
+                },
+                "boards": {
+                  "A1": { "baud": 115200, "chrony": null },
+                  "B2": { "firmware": null },
+                  "C3": { "firmware": { "stm32": null, "esp32": "/esp32-alt.bin" } }
+                },
                 "external": { "app": { "chrony": "/run/c.sock", "sof_delay_ns": 40 }, "other": {} },
               },
             }"#,
@@ -767,9 +820,21 @@ mod tests {
         assert!(c.mqtt.is_none());
         assert_eq!(c.gnss.attach, Attach::Serials(vec!["A1".into()]));
         let a = c.gnss.board("A1");
-        assert_eq!((a.baud, a.initial_baud, a.chrony, a.firmware.as_deref()), (115_200, 115_200, None, Some(Path::new("/fw.bin"))));
+        assert_eq!(
+            (a.baud, a.initial_baud, a.chrony, a.firmware),
+            (
+                115_200,
+                115_200,
+                None,
+                Firmware { stm32: Some(PathBuf::from("/stm32.bin")), esp32: Some(PathBuf::from("/esp32.bin")) },
+            )
+        );
         let b = c.gnss.board("B2");
-        assert_eq!((b.baud, b.chrony.as_deref(), b.firmware), (38_400, Some(Path::new("/run/chrony.B2.sock")), None));
+        assert_eq!((b.baud, b.chrony.as_deref(), b.firmware), (38_400, Some(Path::new("/run/chrony.B2.sock")), Firmware::default()));
+        let c3 = c.gnss.board("C3");
+        assert_eq!(c3.firmware, Firmware { stm32: None, esp32: Some(PathBuf::from("/esp32-alt.bin")) });
+        // Legacy single-string firmware is rejected cleanly.
+        assert!(Config::parse(r#"{"gnss":{"defaults":{"firmware":"/fw.bin"}}}"#).is_err());
         assert_eq!(c.gnss.external["app"].chrony.as_deref(), Some(Path::new("/run/c.sock")));
         assert_eq!((c.gnss.external["app"].sof_delay_ns, c.gnss.external["other"].chrony.is_none()), (40, true));
         assert!(c.gnss.external("sdrrx").is_none());

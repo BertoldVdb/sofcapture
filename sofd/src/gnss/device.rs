@@ -570,7 +570,7 @@ pub fn spawn_tlv(
         tlv: true,
         initial_tick_hz: tick_hz,
         platform: Some(platform),
-        firmware: None,
+        firmware: super::session::FirmwareSet::default(),
         ..cfg
     };
     let stop = Arc::new(AtomicBool::new(false));

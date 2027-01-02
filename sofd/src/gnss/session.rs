@@ -68,6 +68,23 @@ const OTA_CHUNK: usize = 4096;
 /// Max bytes in flight past the last ACK.
 const OTA_WINDOW: usize = 64 * 1024;
 
+/// Candidate firmware images per board platform.
+#[derive(Debug, Clone, Default)]
+pub struct FirmwareSet {
+    pub stm32: Option<Arc<Image>>,
+    pub esp32: Option<Arc<Image>>,
+}
+
+impl FirmwareSet {
+    pub fn for_board(&self, stm32: bool) -> Option<&Arc<Image>> {
+        if stm32 {
+            self.stm32.as_ref()
+        } else {
+            self.esp32.as_ref()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Target receiver baud.
@@ -111,8 +128,8 @@ pub struct Config {
     /// From bus frame start to the device's SOF capture.
     /// None: the board platform's default (`default_sof_delay`).
     pub sof_delay_ns: Option<Ns>,
-    /// Sent if VER reports a different image.
-    pub firmware: Option<Arc<Image>>,
+    /// Sent if VER reports a different image for the board's platform.
+    pub firmware: FirmwareSet,
 }
 
 impl Default for Config {
@@ -138,7 +155,7 @@ impl Default for Config {
             fix: true,
             div: None,
             sof_delay_ns: None,
-            firmware: None,
+            firmware: FirmwareSet::default(),
         }
     }
 }
@@ -247,6 +264,7 @@ pub struct Session {
     receiver: Option<Version>,
     polled_port: Option<Vec<u8>>,
     firmware: Option<DeviceFirmware>,
+    active_firmware: Option<Arc<Image>>,
     state: &'static str,
     message: Option<String>,
     /// Until NAV-STATUS arrives, the NMEA fix is used.
@@ -310,6 +328,7 @@ impl Session {
             receiver: None,
             polled_port: None,
             firmware,
+            active_firmware: None,
             state: "handshake",
             message: None,
             last_nav_status: None,
@@ -691,24 +710,27 @@ impl Session {
         let boot = fw.as_ref().is_some_and(|f| f.platform == BOOTLOADER);
         // The STM32 bootloader starts the app only when asked. It checks the app again first.
         let start = boot && fw.as_ref().is_some_and(|f| f.partition == "valid");
-        if let (Some(img), Some(f)) = (self.cfg.firmware.clone(), &fw) {
+        if let Some(f) = &fw {
             let stm32 = f.platform.starts_with("stm32");
-            let app_differs = f.elf_sha256 != img.elf_sha256 || (boot && !start);
-            if stm32 != img.stm32 {
-                let kind = if img.stm32 { "an STM32" } else { "an ESP32" };
-                self.status("update_failed", Some(format!("firmware is {kind} image, the board is {}", f.platform)), out);
-            } else if app_differs && stm32 && !boot {
-                // Updates go through the bootloader.
-                port.write(&nmea::command("BOOT"));
-                self.rx = Rx::OtaDone { since: now };
-                self.status("restarting", Some(format!("into the bootloader for firmware {}", img.version)), out);
-                return;
-            } else if app_differs {
-                port.write(&nmea::command(&format!("OTA,{},{}", img.data.len(), img.sha256)));
-                self.rx = Rx::OtaStart { since: now };
-                let from = if boot && !start { "none" } else { f.version.as_str() };
-                self.status("updating", Some(format!("firmware {from} -> {}", img.version)), out);
-                return;
+            if let Some(img) = self.cfg.firmware.for_board(stm32).cloned() {
+                let app_differs = f.elf_sha256 != img.elf_sha256 || (boot && !start);
+                if stm32 != img.stm32 {
+                    let kind = if img.stm32 { "an STM32" } else { "an ESP32" };
+                    self.status("update_failed", Some(format!("firmware is {kind} image, the board is {}", f.platform)), out);
+                } else if app_differs && stm32 && !boot {
+                    // Updates go through the bootloader.
+                    port.write(&nmea::command("BOOT"));
+                    self.rx = Rx::OtaDone { since: now };
+                    self.status("restarting", Some(format!("into the bootloader for firmware {}", img.version)), out);
+                    return;
+                } else if app_differs {
+                    self.active_firmware = Some(img.clone());
+                    port.write(&nmea::command(&format!("OTA,{},{}", img.data.len(), img.sha256)));
+                    self.rx = Rx::OtaStart { since: now };
+                    let from = if boot && !start { "none" } else { f.version.as_str() };
+                    self.status("updating", Some(format!("firmware {from} -> {}", img.version)), out);
+                    return;
+                }
             }
         }
         if start {
@@ -754,7 +776,8 @@ impl Session {
 
     fn ota_failed(&mut self, why: &str, now: Ns, port: &mut dyn Port, out: &mut Output) {
         self.status("update_failed", Some(why.to_string()), out);
-        self.cfg.firmware = None;
+        self.active_firmware = None;
+        self.cfg.firmware = FirmwareSet::default();
         if matches!(self.rx, Rx::OtaStart { .. } | Rx::OtaSend { .. }) {
             self.rx = Rx::OtaAbort { since: now };
         } else {
@@ -763,7 +786,7 @@ impl Session {
     }
 
     fn ota_tick(&mut self, now: Ns, port: &mut dyn Port, out: &mut Output) {
-        let Some(img) = self.cfg.firmware.clone() else { return };
+        let Some(img) = self.active_firmware.clone() else { return };
         let len = img.data.len();
         let mut progress = None;
         let failed = match &mut self.rx {
@@ -2020,10 +2043,18 @@ mod tests {
         assert!(r.out.events.iter().any(|e| e["message"] == msg));
     }
 
+    fn esp_fw(img: Arc<super::super::firmware::Image>) -> FirmwareSet {
+        FirmwareSet { esp32: Some(img), stm32: None }
+    }
+
+    fn stm32_fw(img: Arc<super::super::firmware::Image>) -> FirmwareSet {
+        FirmwareSet { stm32: Some(img), esp32: None }
+    }
+
     #[test]
     fn updates_firmware_that_differs() {
         let img = Arc::new(super::super::firmware::test_image("v2", 0xcd, 200_000));
-        let cfg = Config { firmware: Some(img.clone()), ..Config::default() };
+        let cfg = Config { firmware: esp_fw(img.clone()), ..Config::default() };
         let mut r = Run::with(cfg, Fake::new(9600, false, true));
         r.for_secs(5);
         assert_eq!(r.session.state(), "restarting", "{:?}", r.states());
@@ -2041,7 +2072,7 @@ mod tests {
     fn other_device_errors_do_not_fail_the_update() {
         let img = Arc::new(super::super::firmware::test_image("v2", 0xcd, 200_000));
         // The fake answers DIV with ERR,BADDIV, in the same read as VER.
-        let cfg = Config { firmware: Some(img.clone()), div: Some(5), ..Config::default() };
+        let cfg = Config { firmware: esp_fw(img.clone()), div: Some(5), ..Config::default() };
         let mut r = Run::with(cfg, Fake::new(9600, false, true));
         r.for_secs(5);
         assert_eq!(r.session.state(), "restarting", "{:?}", r.states());
@@ -2054,7 +2085,7 @@ mod tests {
         let mut f = Fake::new(9600, false, true);
         // READY comes after sofd gave up on it.
         f.ota_erase_ms = 16_000;
-        let mut r = Run::with(Config { firmware: Some(img), ..Config::default() }, f);
+        let mut r = Run::with(Config { firmware: esp_fw(img), ..Config::default() }, f);
         r.for_secs(40);
         assert!(r.states().contains(&"update_failed".to_string()));
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
@@ -2066,7 +2097,8 @@ mod tests {
         let img = Arc::new(super::super::firmware::test_image("v2", 0xcd, 200_000));
         let mut f = Fake::new(9600, false, true);
         f.platform = "stm32g4";
-        let mut r = Run::with(Config { firmware: Some(img), ..Config::default() }, f);
+        // Even if an ESP32 image is misconfigured under `stm32`, refuse to send it.
+        let mut r = Run::with(Config { firmware: stm32_fw(img), ..Config::default() }, f);
         r.for_secs(15);
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
         assert!(r.fake.ota_image.is_empty());
@@ -2084,7 +2116,7 @@ mod tests {
     fn stm32_app_updates_through_the_bootloader() {
         let mut f = Fake::new(9600, false, true);
         f.platform = "stm32g4";
-        let mut r = Run::with(Config { firmware: Some(stm32_image()), ..Config::default() }, f);
+        let mut r = Run::with(Config { firmware: stm32_fw(stm32_image()), ..Config::default() }, f);
         r.for_secs(5);
         assert_eq!(r.fake.boot_cmds, ["BOOT"]);
         assert!(r.session.restarting());
@@ -2097,7 +2129,7 @@ mod tests {
         let img = stm32_image();
         let mut f = Fake::new(9600, false, true);
         (f.platform, f.partition, f.elf) = (BOOTLOADER, "empty", String::new());
-        let mut r = Run::with(Config { firmware: Some(img.clone()), ..Config::default() }, f);
+        let mut r = Run::with(Config { firmware: stm32_fw(img.clone()), ..Config::default() }, f);
         r.for_secs(5);
         assert!(r.fake.ota_image == img.data);
         assert_eq!(r.fake.boot_cmds, ["START"]);
@@ -2109,10 +2141,10 @@ mod tests {
     fn bootloader_starts_a_valid_app() {
         let img = stm32_image();
         for (firmware, partition, elf, start) in [
-            (Some(img.clone()), "valid", img.elf_sha256.clone(), true),
-            (None, "valid", "ab".repeat(32), true),
-            (None, "invalid", "ab".repeat(32), false),
-            (None, "empty", String::new(), false),
+            (stm32_fw(img.clone()), "valid", img.elf_sha256.clone(), true),
+            (FirmwareSet::default(), "valid", "ab".repeat(32), true),
+            (FirmwareSet::default(), "invalid", "ab".repeat(32), false),
+            (FirmwareSet::default(), "empty", String::new(), false),
         ] {
             let mut f = Fake::new(9600, false, true);
             (f.platform, f.partition, f.elf) = (BOOTLOADER, partition, elf);
@@ -2126,7 +2158,8 @@ mod tests {
 
     #[test]
     fn stm32_image_is_not_sent_to_esp32() {
-        let mut r = Run::with(Config { firmware: Some(stm32_image()), ..Config::default() }, Fake::new(9600, false, true));
+        // Even if an STM32 image is misconfigured under `esp32`, refuse to send it.
+        let mut r = Run::with(Config { firmware: esp_fw(stm32_image()), ..Config::default() }, Fake::new(9600, false, true));
         r.for_secs(15);
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
         assert!(r.fake.ota_image.is_empty());
@@ -2135,11 +2168,33 @@ mod tests {
     }
 
     #[test]
+    fn dual_firmware_selects_matching_platform() {
+        let esp = Arc::new(super::super::firmware::test_image("v2-esp", 0xcd, 200_000));
+        let stm = stm32_image();
+        let fw = FirmwareSet { stm32: Some(stm.clone()), esp32: Some(esp.clone()) };
+
+        // ESP32 board receives the ESP32 image.
+        let mut r_esp = Run::with(Config { firmware: fw.clone(), ..Config::default() }, Fake::new(9600, false, true));
+        r_esp.for_secs(5);
+        assert_eq!(r_esp.session.state(), "restarting", "{:?}", r_esp.states());
+        assert!(r_esp.fake.ota_image == esp.data);
+
+        // STM32 bootloader receives the STM32 image.
+        let mut f_stm = Fake::new(9600, false, true);
+        (f_stm.platform, f_stm.partition, f_stm.elf) = (BOOTLOADER, "empty", String::new());
+        let mut r_stm = Run::with(Config { firmware: fw, ..Config::default() }, f_stm);
+        r_stm.for_secs(5);
+        assert_eq!(r_stm.session.state(), "restarting", "{:?}", r_stm.states());
+        assert!(r_stm.fake.ota_image == stm.data);
+        assert_eq!(r_stm.fake.boot_cmds, ["START"]);
+    }
+
+    #[test]
     fn same_firmware_is_not_sent() {
         let img = Arc::new(super::super::firmware::test_image("v2", 0xcd, 200_000));
         let mut f = Fake::new(9600, false, true);
         f.elf = img.elf_sha256.clone();
-        let mut r = Run::with(Config { firmware: Some(img), ..Config::default() }, f);
+        let mut r = Run::with(Config { firmware: esp_fw(img), ..Config::default() }, f);
         r.for_secs(15);
         assert_eq!(r.session.state(), "ubx", "{:?}", r.states());
         assert!(r.fake.ota_image.is_empty());

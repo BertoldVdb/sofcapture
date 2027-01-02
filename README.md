@@ -149,7 +149,10 @@ runs without MQTT or chrony. A typical GNSS time server:
       "baud": 38400,                 // rate sofd switches the receiver to (keep ≥ 38400)
       "initial_baud": 9600,          // receiver's power-on rate (38400 for u-blox M10/F9)
       "chrony": "/run/chrony.sofgnss.sock",
-      "firmware": "/var/lib/sofd/sofgnss.bin",     // boards are updated to this image
+      "firmware": {                  // boards are updated to the image for their platform
+        "stm32": "/var/lib/sofd/sofgnss-stm32g4-signed.bin",
+        "esp32": "/var/lib/sofd/sofgnss-esp32s3.bin",
+      },
     },
     "boards": {
       // "003000343645501720393657": { "sof_delay_ns": 1300 },   // per-board overrides, by USB serial
